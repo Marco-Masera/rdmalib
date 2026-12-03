@@ -20,7 +20,7 @@
 //! group, a [`RegisteredBuffer`]: reads and writes through it touch
 //! neither the pool nor the registration path.
 
-use std::any::type_name;
+use std::any::{Any, type_name};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -259,6 +259,11 @@ pub(crate) struct GroupConnection {
     /// completion has been polled — until then the device may still
     /// write into it.
     pub(crate) abandoned: Vec<(u64, Slot)>,
+    /// Registered buffers of abandoned owned operations
+    /// ([`OwnedPending`]), parked under their work request until its
+    /// completion has been polled — until then the device may still
+    /// write into them. Type-erased: any `RegisteredBuffer<T>`.
+    pub(crate) parked: Vec<(u64, Box<dyn Any>)>,
 }
 
 impl GroupConnection {
@@ -278,6 +283,7 @@ impl GroupConnection {
             capacity: clamp_staging_capacity(capacity),
             generation: 0,
             abandoned: Vec::new(),
+            parked: Vec::new(),
         }
     }
 
@@ -321,8 +327,14 @@ impl GroupConnection {
     }
 
     /// Give back the slots of abandoned operations whose completions
-    /// have been polled since.
+    /// have been polled since, and release the parked buffers of
+    /// those operations.
     fn sweep(&mut self) {
+        if !self.parked.is_empty() {
+            if let Some(conn) = self.connection.as_ref() {
+                self.parked.retain(|(wr_id, _)| conn.is_outstanding(*wr_id));
+            }
+        }
         let Self {
             staging,
             connection,
@@ -695,6 +707,21 @@ pub struct Pending<'a, R> {
     /// bytes (empty for an unstaged operation); `None` once the
     /// outcome was collected or abandoned.
     finish: Option<Box<dyn FnOnce(&[u8]) -> R + 'a>>,
+    /// When the operation was posted: [`Self::poll`]'s completion
+    /// timeout runs from here.
+    posted: Instant,
+    /// The polls so far: the clock is only read every so often.
+    polls: u32,
+}
+
+/// What one step of [`Pending::step`] found.
+enum Step<R> {
+    /// The operation completed (or its connection was replaced): its
+    /// outcome.
+    Completed(io::Result<R>),
+    /// The operation was given up — a failed poll of its connection,
+    /// or the completion timeout — and may still be outstanding.
+    Abandoned(io::Error),
 }
 
 impl<'a, R> Pending<'a, R> {
@@ -711,6 +738,55 @@ impl<'a, R> Pending<'a, R> {
             generation,
             slot,
             finish: Some(finish),
+            posted: Instant::now(),
+            polls: 0,
+        }
+    }
+
+    /// One non-blocking step: collect the outcome if its completion is
+    /// in; otherwise poll the connection once and try again; give up
+    /// once the completion timeout (counted from the post) is over.
+    /// `None`: still in flight.
+    fn step(&mut self) -> Option<Step<R>> {
+        if let Some(result) = self.try_collect() {
+            return Some(Step::Completed(result));
+        }
+        let polled = self.connection.borrow_mut().poll();
+        if let Err(e) = polled {
+            self.abandon();
+            return Some(Step::Abandoned(e));
+        }
+        if let Some(result) = self.try_collect() {
+            return Some(Step::Completed(result));
+        }
+        self.polls = self.polls.wrapping_add(1);
+        if self.polls & 127 == 0 && self.posted.elapsed() >= rdma::POLL_TIMEOUT {
+            self.abandon();
+            return Some(Step::Abandoned(timed_out()));
+        }
+        None
+    }
+
+    /// Check on the operation once, without waiting: its outcome if
+    /// it is over, `None` while it is in flight. Never loops — call it
+    /// again later, interleaved with other work (e.g. polling other
+    /// operations).
+    ///
+    /// Each call that finds the operation in flight polls its
+    /// connection once. The library's completion timeout (10 seconds)
+    /// runs from the submission: past it, the outcome is `TimedOut`.
+    ///
+    /// # Panics
+    ///
+    /// If called again after it returned the outcome.
+    pub fn poll(&mut self) -> Option<io::Result<R>> {
+        assert!(
+            self.finish.is_some(),
+            "Pending::poll called after the outcome was collected"
+        );
+        match self.step()? {
+            Step::Completed(result) => Some(result),
+            Step::Abandoned(e) => Some(Err(e)),
         }
     }
 
@@ -897,6 +973,117 @@ pub fn wait_all<'a, R>(handles: impl IntoIterator<Item = Pending<'a, R>>) -> Vec
         .into_iter()
         .map(|result| result.expect("every operation has an outcome"))
         .collect()
+}
+
+/// An operation on a [`RegisteredBuffer`] moved into it — submitted
+/// by [`RemoteMemoryRegion::submit_read_into_owned`] or
+/// [`RemoteMemoryRegion::submit_write_from_owned`]. Unlike
+/// [`Pending`], it borrows nothing, so it can be stored next to the
+/// buffer's owner and polled ([`Self::poll`]) between other work: the
+/// building block of non-blocking clients.
+///
+/// The buffer comes back with the outcome ([`OwnedOutcome::Done`]),
+/// failed completions included. Only an operation given up while it
+/// may still be in flight — its connection's poll failed, or the
+/// completion timeout ran out — keeps it ([`OwnedOutcome::Lost`]):
+/// the buffer is parked in the connection until the device is done
+/// with it, then dropped.
+///
+/// Dropping the handle uncollected waits for the completion, as
+/// [`Pending`] does, then drops the buffer.
+#[must_use = "an owned operation returns its buffer only through `poll` or `wait`"]
+pub struct OwnedPending<T: RemoteSafe> {
+    /// Declared first: dropped (waiting for the completion) before
+    /// the buffer is.
+    pending: Pending<'static, ()>,
+    buffer: Option<RegisteredBuffer<T>>,
+}
+
+/// The outcome of an [`OwnedPending`] operation.
+#[derive(Debug)]
+pub enum OwnedOutcome<T: RemoteSafe> {
+    /// The operation is over: its buffer, and its result — what the
+    /// borrowing form's `wait` returns (a remote access error, a
+    /// flush, a replaced connection's `ConnectionReset`…).
+    Done(RegisteredBuffer<T>, io::Result<()>),
+    /// The operation was given up while it may still be in flight (a
+    /// failed poll, or the completion timeout): the buffer stays
+    /// parked in the connection until the device is done with it.
+    Lost(io::Error),
+}
+
+impl<T: RemoteSafe> OwnedPending<T> {
+    fn new(buffer: RegisteredBuffer<T>, wr_id: u64, generation: u32) -> Self {
+        Self {
+            pending: Pending::new(
+                Rc::clone(&buffer.connection),
+                wr_id,
+                generation,
+                None,
+                Box::new(|_: &[u8]| ()),
+            ),
+            buffer: Some(buffer),
+        }
+    }
+
+    /// Check on the operation once, without waiting — as
+    /// [`Pending::poll`]: its outcome if it is over, `None` while it
+    /// is in flight. Never loops.
+    ///
+    /// # Panics
+    ///
+    /// If called again after it returned the outcome.
+    pub fn poll(&mut self) -> Option<OwnedOutcome<T>> {
+        assert!(
+            self.buffer.is_some(),
+            "OwnedPending::poll called after the outcome was collected"
+        );
+        let step = self.pending.step()?;
+        let buffer = self.buffer.take().expect("checked above");
+        match step {
+            Step::Completed(result) => Some(OwnedOutcome::Done(buffer, result)),
+            Step::Abandoned(e) => {
+                self.park(buffer);
+                Some(OwnedOutcome::Lost(e))
+            }
+        }
+    }
+
+    /// Wait for the operation and return its outcome.
+    pub fn wait(mut self) -> OwnedOutcome<T> {
+        loop {
+            if let Some(outcome) = self.poll() {
+                return outcome;
+            }
+        }
+    }
+
+    /// Hand an abandoned operation's buffer to its connection, which
+    /// drops it once the request is no longer outstanding.
+    fn park(&self, buffer: RegisteredBuffer<T>) {
+        let mut gc = self.pending.connection.borrow_mut();
+        let outstanding = gc.generation == self.pending.generation
+            && gc
+                .connection
+                .as_ref()
+                .is_some_and(|conn| conn.is_outstanding(self.pending.wr_id));
+        if outstanding {
+            gc.parked.push((self.pending.wr_id, Box::new(buffer)));
+        } else {
+            // Over, or its connection is gone: nothing writes into it.
+            drop(gc);
+            drop(buffer);
+        }
+    }
+}
+
+impl<T: RemoteSafe> fmt::Debug for OwnedPending<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedPending")
+            .field("pending", &self.pending)
+            .field("buffer", &self.buffer)
+            .finish()
+    }
 }
 
 /// The session's cache entry for one region: the identity and
@@ -1381,14 +1568,7 @@ impl RemoteMemoryRegion {
         count: usize,
         buf: &'a mut RegisteredBuffer<T>,
     ) -> io::Result<Pending<'a, ()>> {
-        let (byte_offset, byte_len) = self.registered_span::<T>("read", offset, count, buf)?;
-        let (wr_id, generation) = {
-            let mr = buf.registered()?;
-            let slot = buf.connection.borrow();
-            let conn = slot.get()?;
-            let wr_id = conn.post_read(&mr, 0, self.remote_addr + byte_offset, self.rkey, byte_len)?;
-            (wr_id, slot.generation)
-        };
+        let (wr_id, generation) = self.post_read_registered(offset, count, buf)?;
         let connection = Rc::clone(&buf.connection);
         Ok(Pending::new(
             connection,
@@ -1416,20 +1596,7 @@ impl RemoteMemoryRegion {
         count: usize,
         buf: &'a RegisteredBuffer<T>,
     ) -> io::Result<Pending<'a, ()>> {
-        let (byte_offset, byte_len) = self.registered_span::<T>("write", offset, count, buf)?;
-        let (wr_id, generation) = {
-            let mr = buf.registered()?;
-            let slot = buf.connection.borrow();
-            let conn = slot.get()?;
-            let remote = self.remote_addr + byte_offset;
-            // Inline saves the device one trip to the buffer's memory.
-            let wr_id = if byte_len <= conn.inline_cap() {
-                conn.post_write_inline(buf.buf.as_ptr() as u64, remote, self.rkey, byte_len)?
-            } else {
-                conn.post_write(&mr, 0, remote, self.rkey, byte_len)?
-            };
-            (wr_id, slot.generation)
-        };
+        let (wr_id, generation) = self.post_write_registered(offset, count, buf)?;
         Ok(Pending::new(
             Rc::clone(&buf.connection),
             wr_id,
@@ -1439,6 +1606,82 @@ impl RemoteMemoryRegion {
                 let _ = buf;
             }),
         ))
+    }
+
+    /// Submit the read [`Self::submit_read_into_registered`] performs,
+    /// with the buffer moved into the operation instead of borrowed:
+    /// the returned [`OwnedPending`] holds no borrow, so it can be
+    /// kept anywhere — next to the buffer's former owner included —
+    /// and polled later. The buffer comes back with the outcome.
+    ///
+    /// The same checks and limits as the borrowing form. A failed
+    /// submission hands the buffer back with the error.
+    pub fn submit_read_into_owned<T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+        buf: RegisteredBuffer<T>,
+    ) -> Result<OwnedPending<T>, (io::Error, RegisteredBuffer<T>)> {
+        match self.post_read_registered(offset, count, &buf) {
+            Ok((wr_id, generation)) => Ok(OwnedPending::new(buf, wr_id, generation)),
+            Err(e) => Err((e, buf)),
+        }
+    }
+
+    /// Submit the write [`Self::submit_write_from_registered`]
+    /// performs, with the buffer moved into the operation instead of
+    /// borrowed: as [`Self::submit_read_into_owned`].
+    pub fn submit_write_from_owned<T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+        buf: RegisteredBuffer<T>,
+    ) -> Result<OwnedPending<T>, (io::Error, RegisteredBuffer<T>)> {
+        match self.post_write_registered(offset, count, &buf) {
+            Ok((wr_id, generation)) => Ok(OwnedPending::new(buf, wr_id, generation)),
+            Err(e) => Err((e, buf)),
+        }
+    }
+
+    /// Post the zero-copy read of `count` elements at element `offset`
+    /// into `buf`, without waiting: its work request id and the
+    /// connection generation it was posted under. The caller keeps
+    /// `buf` alive and untouched until the request is over.
+    fn post_read_registered<T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+        buf: &RegisteredBuffer<T>,
+    ) -> io::Result<(u64, u32)> {
+        let (byte_offset, byte_len) = self.registered_span::<T>("read", offset, count, buf)?;
+        let mr = buf.registered()?;
+        let slot = buf.connection.borrow();
+        let conn = slot.get()?;
+        let wr_id = conn.post_read(&mr, 0, self.remote_addr + byte_offset, self.rkey, byte_len)?;
+        Ok((wr_id, slot.generation))
+    }
+
+    /// Post the zero-copy write of `buf`'s first `count` elements to
+    /// element `offset`, without waiting: as
+    /// [`Self::post_read_registered`].
+    fn post_write_registered<T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+        buf: &RegisteredBuffer<T>,
+    ) -> io::Result<(u64, u32)> {
+        let (byte_offset, byte_len) = self.registered_span::<T>("write", offset, count, buf)?;
+        let mr = buf.registered()?;
+        let slot = buf.connection.borrow();
+        let conn = slot.get()?;
+        let remote = self.remote_addr + byte_offset;
+        // Inline saves the device one trip to the buffer's memory.
+        let wr_id = if byte_len <= conn.inline_cap() {
+            conn.post_write_inline(buf.buf.as_ptr() as u64, remote, self.rkey, byte_len)?
+        } else {
+            conn.post_write(&mr, 0, remote, self.rkey, byte_len)?
+        };
+        Ok((wr_id, slot.generation))
     }
 
     /// Post a staged read of `len` bytes at `remote_addr` through the
@@ -1920,6 +2163,7 @@ impl RemoteMemorySession {
             // on their next use.
             slot.staging = None;
             slot.abandoned.clear();
+            slot.parked.clear();
             slot.connection = Some(conn);
             slot.capacity = self.staging_capacity.get();
             slot.generation = slot.generation.wrapping_add(1);

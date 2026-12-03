@@ -15,7 +15,13 @@
 //! Every client data operation blocks until it completes, and has a
 //! `submit_*` counterpart that posts it and returns a [`Pending`]
 //! handle instead: operations submitted back to back are in flight
-//! together, and [`wait_all`] collects them.
+//! together, and [`wait_all`] collects them. Handles can also be
+//! checked without blocking — [`Pending::poll`] looks once and
+//! returns — and the `submit_*_owned` forms move a
+//! [`RegisteredBuffer`] into the operation ([`OwnedPending`]), so a
+//! handle borrows nothing and a client can keep it in flight between
+//! polls, handing the buffer back with the outcome
+//! ([`OwnedOutcome`]).
 
 pub mod rdma;
 
@@ -25,7 +31,7 @@ mod pod;
 mod providers;
 
 pub use clients::{
-    GetRegionError, Pending, RegionNotFound, RegisteredBuffer, RemoteMemoryProviderAddr,
+    GetRegionError, OwnedOutcome, OwnedPending, Pending, RegionNotFound, RegisteredBuffer, RemoteMemoryProviderAddr,
     RemoteMemoryRegion, RemoteMemorySession, wait_all,
 };
 pub use pod::RemoteSafe;

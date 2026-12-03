@@ -138,6 +138,27 @@ for result in rdmalib::wait_all(handles) {
 - **Limits.** A connection holds up to `rdmalib::rdma::QUEUE_DEPTH` (128) operations in flight; posting past that first waits for room. Submitted reads and writes that go through the staging pool (the non-registered ones, except small inline writes) each own a slice of the pool until collected: an operation larger than the whole pool fails with `InvalidInput` (the blocking method splits it into chunks instead), and one that doesn't fit beside the other pending operations fails with `WouldBlock`. The registered variants use no pool space, so the queue depth is their only limit.
 - `wait_all` takes handles of one result type. For a mix, call it once per type: every operation is in flight from its submission, so grouping them costs no parallelism.
 
+## Polling without blocking: poll and owned buffers
+
+`wait` and `wait_all` block. To drive operations from a loop that does other work in between — many clients on one thread, a quorum that only needs some of them — check a handle with `poll()` instead: it looks once (collects the outcome if its completion is in, else polls the connection once) and returns `None` while the operation is in flight. It never loops. The completion timeout still runs from the submission: past it, `poll` returns `TimedOut`.
+
+A `Pending` borrows its buffer, so it can't be stored next to the buffer's owner. The **owned** registered variants move the buffer into the operation and hand it back with the outcome:
+
+```rust
+let mut op = region.submit_read_into_owned(0, 16, buf) // buf: RegisteredBuffer<u64>, moved in
+    .map_err(|(e, _buf)| e)?;                        // a failed submit returns it too
+// ... store `op` anywhere, do other work, then:
+match op.poll() {
+    None => { /* still in flight: poll again later */ }
+    Some(OwnedOutcome::Done(buf, result)) => { result?; /* buf holds the data */ }
+    Some(OwnedOutcome::Lost(e)) => { /* given up (timeout, failed poll): buf stays parked */ }
+}
+```
+
+- `Done` comes back for every completed operation, failed ones included (remote access error, flush, replaced connection): the buffer is yours again.
+- `Lost` means the operation was given up while the device might still write into the buffer: the library keeps (parks) it until the completion arrives, then drops it.
+- Dropping an `OwnedPending` uncollected waits for its completion, like `Pending`.
+
 ## Revocable access
 
 Permission management and revocation is managed through **groups**.

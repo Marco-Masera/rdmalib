@@ -239,3 +239,40 @@ fn wait_all_of_nothing_is_nothing() {
     let results: Vec<io::Result<()>> = wait_all(Vec::new());
     assert!(results.is_empty());
 }
+
+fn unconnected_buffer(len: usize) -> RegisteredBuffer<u64> {
+    RegisteredBuffer {
+        group: 0,
+        connection: Rc::new(RefCell::new(GroupConnection::empty())),
+        generation: Cell::new(0),
+        mr: RefCell::new(None),
+        buf: vec![7u64; len],
+    }
+}
+
+#[test]
+fn owned_submits_hand_the_buffer_back_on_failure() {
+    let u64_region = region(8, 8, "u64");
+    // Bad input: refused before anything is posted, buffer returned
+    // intact.
+    let (e, buffer) = u64_region
+        .submit_read_into_owned(0, 5, unconnected_buffer(4))
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(buffer.as_slice(), &[7u64; 4]);
+    let (e, buffer) = u64_region
+        .submit_write_from_owned(511, 2, buffer)
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    // Valid input: the failure is for want of the connection, and the
+    // buffer still comes back.
+    let (e, buffer) = u64_region
+        .submit_read_into_owned(0, 4, buffer)
+        .unwrap_err();
+    assert_ne!(e.kind(), io::ErrorKind::InvalidInput);
+    let (e, buffer) = u64_region
+        .submit_write_from_owned(0, 4, buffer)
+        .unwrap_err();
+    assert_ne!(e.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(buffer.len(), 4);
+}
