@@ -11,7 +11,7 @@
 //! between threads, while exclusive ownership keeps a single object
 //! used by one thread at a time.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fmt;
 use std::io;
@@ -19,14 +19,17 @@ use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::wr_table::{Taken, WrTable};
+
 /// RDMA port space used by the connections: TCP-style, reliable.
 const RDMA_PS_TCP: c_int = 0x0106;
 
 /// Timeout of the address and route resolution, in milliseconds.
 const RESOLVE_TIMEOUT_MS: c_int = 2000;
 
-/// How long [`Connection::read`] waits for the read completion.
-const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a wait for one work request's completion lasts
+/// ([`Connection::wait`], and every synchronous operation on it).
+pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an accept — or a connect's establishment — waits for
 /// its next connection-manager event before giving up. The session
@@ -39,9 +42,16 @@ const CM_EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// re-check the channel.
 const CM_EVENT_POLL: Duration = Duration::from_millis(1);
 
-/// Depth of the per-connection completion queue; the queue pair is
-/// created with as many send work requests.
-const CQ_SIZE: c_int = 16;
+/// Work requests one connection can have in flight: the depth of its
+/// completion queue and of its queue pair's send queue. Every send is
+/// signaled, so each in-flight request owes exactly one completion and
+/// the queue cannot overrun while posts stay within this bound — which
+/// [`Connection`] enforces by draining completions before posting past
+/// it.
+pub const QUEUE_DEPTH: usize = 128;
+
+/// Completions drained per `ibv_poll_cq` call.
+const POLL_BATCH: usize = 16;
 
 /// Connection requests the listener keeps pending.
 const LISTEN_BACKLOG: c_int = 16;
@@ -1128,8 +1138,13 @@ impl fmt::Debug for ProtectionDomain {
 /// the memory registered in it work through the domain's connections,
 /// so connections sharing a domain (a group of readers) share access.
 ///
-/// Operations are synchronous; like every handle of this module the
-/// type is `Send` but not `Sync`.
+/// Operations come in two flavors: synchronous ([`Self::read`],
+/// [`Self::write`], [`Self::write_inline`]), and post-only
+/// ([`Self::post_read`], [`Self::post_write`],
+/// [`Self::post_write_inline`]), which return the work request id
+/// for [`Self::poll`] + [`Self::take`] or [`Self::wait`] — up to
+/// [`QUEUE_DEPTH`] requests in flight at once. Like every handle of
+/// this module the type is `Send` but not `Sync`.
 pub struct Connection {
     /// The communication identifier.
     id: *mut RdmaCmId,
@@ -1146,8 +1161,10 @@ pub struct Connection {
     /// at most this many bytes can be posted with [`IBV_SEND_INLINE`],
     /// straight from the caller's memory.
     inline_cap: u32,
-    /// Work request ids, to match completions in [`Connection::read`].
-    next_wr_id: Cell<u64>,
+    /// The outstanding work requests: ids, completions drained but not
+    /// yet taken by their waiter, and the in-flight count the send
+    /// queue's depth bounds (see [`WrTable`]).
+    wrs: RefCell<WrTable>,
 }
 
 // SAFETY: the wrapped connection has no thread affinity (its `Cell`
@@ -1186,7 +1203,7 @@ impl Connection {
             pd: None,
             event_channel,
             inline_cap: 0,
-            next_wr_id: Cell::new(0),
+            wrs: RefCell::new(WrTable::default()),
         };
         conn.connect_to(&mut dst, private)?;
         Ok(conn)
@@ -1265,7 +1282,15 @@ impl Connection {
         let context = unsafe { (*self.id).verbs };
         let cq = check_ptr(
             "ibv_create_cq",
-            unsafe { ibv_create_cq(context, CQ_SIZE, std::ptr::null_mut(), std::ptr::null_mut(), 0) },
+            unsafe {
+                ibv_create_cq(
+                    context,
+                    QUEUE_DEPTH as c_int,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
         )?;
         self.cq = cq;
 
@@ -1280,8 +1305,10 @@ impl Connection {
             recv_cq: cq,
             srq: std::ptr::null_mut(),
             cap: IbvQpCap {
-                max_send_wr: CQ_SIZE as u32,
-                max_recv_wr: CQ_SIZE as u32,
+                max_send_wr: QUEUE_DEPTH as u32,
+                // Nothing is ever received: one-sided operations and
+                // binds only.
+                max_recv_wr: 1,
                 max_send_sge: 1,
                 max_recv_sge: 1,
                 max_inline_data: 0,
@@ -1348,7 +1375,26 @@ impl Connection {
     /// [`POLL_TIMEOUT`] elapses. Out-of-bounds reads are detected by
     /// the remote machine and fail with a remote access error.
     pub fn read(&self, mr: &MemoryRegion, remote_addr: u64, rkey: u32, len: usize) -> io::Result<()> {
-        self.one_sided("read", IBV_WR_RDMA_READ, mr, remote_addr, rkey, len)
+        let wr_id = self.post_read(mr, 0, remote_addr, rkey, len)?;
+        self.wait(wr_id, "read")
+    }
+
+    /// Post a read like [`Self::read`]'s, landing at byte
+    /// `local_offset` of `mr` instead of its start, without waiting:
+    /// returns its work request id, to [`Self::take`] or
+    /// [`Self::wait`] for.
+    ///
+    /// `local_offset..local_offset + len` of `mr` belongs to the
+    /// device until the completion is polled.
+    pub fn post_read(
+        &self,
+        mr: &MemoryRegion,
+        local_offset: usize,
+        remote_addr: u64,
+        rkey: u32,
+        len: usize,
+    ) -> io::Result<u64> {
+        self.one_sided("read", IBV_WR_RDMA_READ, mr, local_offset, remote_addr, rkey, len)
     }
 
     /// Write the first `len` bytes of `mr`, a region registered in
@@ -1361,7 +1407,26 @@ impl Connection {
     /// share is — and out-of-bounds writes are detected by the remote
     /// machine and fail with a remote access error.
     pub fn write(&self, mr: &MemoryRegion, remote_addr: u64, rkey: u32, len: usize) -> io::Result<()> {
-        self.one_sided("write", IBV_WR_RDMA_WRITE, mr, remote_addr, rkey, len)
+        let wr_id = self.post_write(mr, 0, remote_addr, rkey, len)?;
+        self.wait(wr_id, "write")
+    }
+
+    /// Post a write like [`Self::write`]'s, sourced from byte
+    /// `local_offset` of `mr` instead of its start, without waiting:
+    /// returns its work request id, to [`Self::take`] or
+    /// [`Self::wait`] for.
+    ///
+    /// `local_offset..local_offset + len` of `mr` belongs to the
+    /// device until the completion is polled.
+    pub fn post_write(
+        &self,
+        mr: &MemoryRegion,
+        local_offset: usize,
+        remote_addr: u64,
+        rkey: u32,
+        len: usize,
+    ) -> io::Result<u64> {
+        self.one_sided("write", IBV_WR_RDMA_WRITE, mr, local_offset, remote_addr, rkey, len)
     }
 
     /// The inline budget the device granted this connection's queue
@@ -1394,6 +1459,24 @@ impl Connection {
         rkey: u32,
         len: usize,
     ) -> io::Result<()> {
+        let wr_id = self.post_write_inline(local_addr, remote_addr, rkey, len)?;
+        self.wait(wr_id, "write")
+    }
+
+    /// Post the write [`Self::write_inline`] performs, without
+    /// waiting: returns its work request id, to [`Self::take`] or
+    /// [`Self::wait`] for.
+    ///
+    /// The payload is copied into the work request while it is
+    /// posted: the memory at `local_addr` is free again as soon as
+    /// this returns.
+    pub fn post_write_inline(
+        &self,
+        local_addr: u64,
+        remote_addr: u64,
+        rkey: u32,
+        len: usize,
+    ) -> io::Result<u64> {
         if len == 0 {
             return Err(invalid("cannot write zero bytes"));
         }
@@ -1409,7 +1492,7 @@ impl Connection {
             lkey: 0,
         };
         let mut send_wr = IbvSendWr {
-            wr_id: self.next_wr_id.replace(self.next_wr_id.get() + 1),
+            wr_id: 0, // assigned by `post`
             next: std::ptr::null_mut(),
             sg_list: &mut sge,
             num_sge: 1,
@@ -1420,7 +1503,7 @@ impl Connection {
                 rdma: IbvRdmaWr { remote_addr, rkey },
             },
         };
-        self.post_and_wait("write", &mut send_wr)
+        self.post("write", &mut send_wr)
     }
 
     /// Bind `window` over `mr`'s `addr`..`addr + len`, granting
@@ -1497,7 +1580,7 @@ impl Connection {
         let bind =
             bind.ok_or_else(|| io::Error::other("ibv_bind_mw failed: the device supports no memory windows"))?;
 
-        let wr_id = self.next_wr_id.replace(self.next_wr_id.get() + 1);
+        let wr_id = self.reserve()?;
         let mut request = IbvMwBind {
             wr_id,
             send_flags: IBV_SEND_SIGNALED,
@@ -1519,7 +1602,8 @@ impl Connection {
             "ibv_bind_mw",
             unsafe { bind((*self.id).qp, window.mw, &mut request) },
         )?;
-        match self.wait_completion("bind the window", wr_id) {
+        self.wrs.borrow_mut().posted(wr_id, "bind the window");
+        match self.wait(wr_id, "bind the window") {
             Ok(()) => {
                 let fresh = unsafe { (*window.mw).rkey };
                 window.rkey.set(fresh);
@@ -1534,23 +1618,25 @@ impl Connection {
         }
     }
 
-    /// Post one one-sided RDMA operation and wait for its completion.
+    /// Post one one-sided RDMA operation, returning its work request
+    /// id.
     ///
     /// `opcode` picks the operation ([`IBV_WR_RDMA_READ`] or
     /// [`IBV_WR_RDMA_WRITE`]); `op` names it in error messages. The
-    /// first `len` bytes of `mr` are the operation's local end — the
-    /// destination of a read, the source of a write — and
+    /// `len` bytes of `mr` from `local_offset` on are the operation's
+    /// local end — the destination of a read, the source of a write — and
     /// `remote_addr`, accessed with `rkey`, its remote end; `mr` must
     /// be registered in this connection's protection domain.
     fn one_sided(
         &self,
-        op: &str,
+        op: &'static str,
         opcode: c_int,
         mr: &MemoryRegion,
+        local_offset: usize,
         remote_addr: u64,
         rkey: u32,
         len: usize,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         if len == 0 {
             return Err(invalid(format!("cannot {op} zero bytes")));
         }
@@ -1559,9 +1645,9 @@ impl Connection {
                 "{op} of {len} bytes exceeds the 4 GiB addressable by a single operation; split it"
             )));
         }
-        if len > mr.size {
+        if local_offset.saturating_add(len) > mr.size {
             return Err(invalid(format!(
-                "{op} of {len} bytes exceeds the registered region of {} bytes",
+                "{op} of {len} bytes at local offset {local_offset} exceeds the registered region of {} bytes",
                 mr.size
             )));
         }
@@ -1573,12 +1659,12 @@ impl Connection {
         }
 
         let mut sge = IbvSge {
-            addr: mr.addr,
+            addr: mr.addr + local_offset as u64,
             length: len as u32,
             lkey: mr.lkey,
         };
         let mut send_wr = IbvSendWr {
-            wr_id: self.next_wr_id.replace(self.next_wr_id.get() + 1),
+            wr_id: 0, // assigned by `post`
             next: std::ptr::null_mut(),
             sg_list: &mut sge,
             num_sge: 1,
@@ -1589,48 +1675,127 @@ impl Connection {
                 rdma: IbvRdmaWr { remote_addr, rkey },
             },
         };
-        self.post_and_wait(op, &mut send_wr)
+        self.post(op, &mut send_wr)
     }
 
-    /// Post one work request and wait for its completion.
-    ///
-    /// The request is identified by its work request id, which stale
-    /// completions (e.g. left by an operation that timed out) do not
-    /// match; those are skipped.
-    fn post_and_wait(&self, op: &str, wr: &mut IbvSendWr) -> io::Result<()> {
+    /// A work request id for the next post, once the send queue has
+    /// room for it: at [`QUEUE_DEPTH`] requests in flight, completions
+    /// are drained first — each in-flight request owes one, flushes
+    /// included, so the wait always ends, bounded by
+    /// [`POLL_TIMEOUT`] for a device that stopped reporting.
+    fn reserve(&self) -> io::Result<u64> {
+        let deadline = Instant::now() + POLL_TIMEOUT;
+        while self.wrs.borrow().in_flight() >= QUEUE_DEPTH {
+            if self.poll()? == 0 && Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for room in the RDMA send queue",
+                ));
+            }
+        }
+        Ok(self.wrs.borrow_mut().next_id())
+    }
+
+    /// Post one work request — `op` names it — and record it as in
+    /// flight, returning its id.
+    fn post(&self, op: &'static str, wr: &mut IbvSendWr) -> io::Result<u64> {
+        wr.wr_id = self.reserve()?;
         // ibv_post_send is a static inline call in verbs.h, dispatched
         // through the device's command table.
         let mut bad_wr: *mut IbvSendWr = std::ptr::null_mut();
         let qp = unsafe { (*self.id).qp };
         let post_send = unsafe { (*(*qp).context).ops.post_send };
         check("ibv_post_send", unsafe { post_send(qp, wr, &mut bad_wr) })?;
-        self.wait_completion(op, wr.wr_id)
+        self.wrs.borrow_mut().posted(wr.wr_id, op);
+        Ok(wr.wr_id)
     }
 
-    /// Wait for the completion of work request `wr_id`, skipping
-    /// stale completions others left. The failure of a completed
-    /// work request is classified (see [`CompletionStatus`]); every
-    /// work request of this connection is signaled, so one always
-    /// arrives — or the deadline does.
-    fn wait_completion(&self, op: &str, wr_id: u64) -> io::Result<()> {
-        // Spin on the completion queue: polling is user-space work on
-        // every verbs device, which is what the latency wants.
+    /// Drain the completions the queue holds right now — at most one
+    /// batch, without blocking — recording each under its work request
+    /// id. Returns how many were drained.
+    ///
+    /// Whoever polls, every completion lands in the table for its own
+    /// request's [`Self::take`]: none is ever discarded.
+    pub fn poll(&self) -> io::Result<usize> {
         // ibv_poll_cq is a static inline call in verbs.h, dispatched
         // like ibv_post_send.
         let poll_cq = unsafe { (*(*self.cq).context).ops.poll_cq };
+        // SAFETY: `IbvWc` is plain data, valid zeroed; its size matches
+        // `struct ibv_wc` (pinned by the layout tests), so the array
+        // has the stride the device writes with.
+        let mut wcs: [IbvWc; POLL_BATCH] = unsafe { std::mem::zeroed() };
+        let ret = unsafe { poll_cq(self.cq, POLL_BATCH as c_int, wcs.as_mut_ptr()) };
+        if ret < 0 {
+            check("ibv_poll_cq", -ret)?;
+        }
+        let drained = ret.max(0) as usize;
+        let mut wrs = self.wrs.borrow_mut();
+        for wc in &wcs[..drained] {
+            let outcome = if wc.status == IBV_WC_SUCCESS {
+                Ok(())
+            } else {
+                // The table names the operation; the completion only
+                // knows the id.
+                Err(CompletionError::of_wc("", wc))
+            };
+            wrs.completed(wc.wr_id, outcome);
+        }
+        Ok(drained)
+    }
+
+    /// The outcome of work request `wr_id`, if its completion has been
+    /// polled — removing it — or `None` while it is still in flight.
+    ///
+    /// A request that is unknown here (never posted through this
+    /// connection, already taken, or abandoned) is an `InvalidInput`
+    /// error.
+    pub fn take(&self, wr_id: u64) -> Option<io::Result<()>> {
+        match self.wrs.borrow_mut().take(wr_id) {
+            Taken::Done(outcome) => Some(outcome.map_err(io::Error::other)),
+            Taken::Pending => None,
+            Taken::Unknown => Some(Err(invalid(format!(
+                "work request {wr_id} is not outstanding on this connection"
+            )))),
+        }
+    }
+
+    /// Stop waiting for work request `wr_id`: its completion, past or
+    /// future, is dropped. It keeps counting against [`QUEUE_DEPTH`]
+    /// until that completion is polled.
+    pub fn abandon(&self, wr_id: u64) {
+        self.wrs.borrow_mut().abandon(wr_id);
+    }
+
+    /// Whether work request `wr_id` is posted and its completion not
+    /// yet polled — abandoned requests included: until then, the
+    /// device may still touch its local memory.
+    pub fn is_outstanding(&self, wr_id: u64) -> bool {
+        self.wrs.borrow().is_outstanding(wr_id)
+    }
+
+    /// Work requests posted whose completions have not been polled.
+    pub fn in_flight(&self) -> usize {
+        self.wrs.borrow().in_flight()
+    }
+
+    /// Wait for the completion of work request `wr_id` — `op` names it
+    /// in the timeout error — polling the queue, and take it. The
+    /// failure of a completed request is classified (see
+    /// [`CompletionStatus`]); every work request of this connection
+    /// is signaled, so one always arrives — or [`POLL_TIMEOUT`] does,
+    /// which abandons the request.
+    pub fn wait(&self, wr_id: u64, op: &str) -> io::Result<()> {
+        // Spin on the completion queue: polling is user-space work on
+        // every verbs device, which is what the latency wants.
         let deadline = Instant::now() + POLL_TIMEOUT;
-        let mut wc: IbvWc = unsafe { std::mem::zeroed() };
         let mut polls: u32 = 0;
         loop {
-            let ret = unsafe { poll_cq(self.cq, 1, &mut wc) };
-            if ret < 0 {
-                check("ibv_poll_cq", -ret)?;
+            if let Some(outcome) = self.take(wr_id) {
+                return outcome;
             }
-            if ret == 1 && wc.wr_id == wr_id {
-                if wc.status != IBV_WC_SUCCESS {
-                    return Err(io::Error::other(CompletionError::of_wc(op, &wc)));
-                }
-                return Ok(());
+            if let Err(e) = self.poll() {
+                self.abandon(wr_id);
+                return Err(e);
             }
             // Reading the clock is a vDSO call next to the few
             // instructions of a poll, so the deadline is only checked
@@ -1638,6 +1803,7 @@ impl Connection {
             // completion — the queue is polled on every iteration.
             polls = polls.wrapping_add(1);
             if polls & 127 == 0 && Instant::now() >= deadline {
+                self.abandon(wr_id);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("timed out waiting for the RDMA {op} completion"),
@@ -1836,7 +2002,7 @@ impl Listener {
             // this connection must not destroy.
             event_channel: std::ptr::null_mut(),
             inline_cap: 0,
-            next_wr_id: Cell::new(0),
+            wrs: RefCell::new(WrTable::default()),
         };
 
         let context = unsafe { (*child).verbs };

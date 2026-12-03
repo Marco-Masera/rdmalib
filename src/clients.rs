@@ -27,6 +27,7 @@ use std::fmt;
 use std::io;
 use std::mem::{align_of, size_of};
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::RemoteSafe;
 use crate::meta::{Channel, Message, PROTOCOL_VERSION, RegionDesc, TupleDesc};
@@ -126,14 +127,96 @@ pub struct RemoteMemorySession {
     staging_capacity: Cell<usize>,
 }
 
+/// A span of a staging pool, handed to one operation: the bytes
+/// `start..start + len` of the pool's buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Slot {
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+}
+
+/// The allocator of a staging pool's spans: first fit over the free
+/// spans, kept sorted by start and coalesced on free, so operations
+/// in flight at once each own a disjoint span, and completions in
+/// any order give their spans back.
+///
+/// Pure bookkeeping — no memory of its own — so it is testable
+/// without a device.
+#[derive(Debug)]
+pub(crate) struct StagingAlloc {
+    /// The free spans, as `(start, len)`, sorted by start, never
+    /// adjacent (adjacent spans are merged) and never empty.
+    free: Vec<(usize, usize)>,
+    capacity: usize,
+}
+
+impl StagingAlloc {
+    /// An allocator over a pool of `capacity` bytes, all free.
+    pub(crate) fn new(capacity: usize) -> Self {
+        let free = if capacity == 0 { vec![] } else { vec![(0, capacity)] };
+        Self { free, capacity }
+    }
+
+    /// The pool's size, in bytes.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// A span of exactly `len` bytes, the lowest that fits, or `None`
+    /// if no free span is that large. `len` must be non-zero.
+    pub(crate) fn alloc(&mut self, len: usize) -> Option<Slot> {
+        debug_assert!(len > 0, "zero-length staging slots are never handed out");
+        let i = self.free.iter().position(|&(_, free)| free >= len)?;
+        let (start, free) = self.free[i];
+        if free == len {
+            self.free.remove(i);
+        } else {
+            self.free[i] = (start + len, free - len);
+        }
+        Some(Slot { start, len })
+    }
+
+    /// Give `slot` back, merging it with its free neighbors.
+    pub(crate) fn free(&mut self, slot: Slot) {
+        let i = self.free.partition_point(|&(start, _)| start < slot.start);
+        debug_assert!(
+            i == 0 || self.free[i - 1].0 + self.free[i - 1].1 <= slot.start,
+            "slot freed twice or overlapping a free span"
+        );
+        let merges_prev = i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == slot.start;
+        let merges_next = i < self.free.len() && slot.start + slot.len == self.free[i].0;
+        match (merges_prev, merges_next) {
+            (true, true) => {
+                self.free[i - 1].1 += slot.len + self.free[i].1;
+                self.free.remove(i);
+            }
+            (true, false) => self.free[i - 1].1 += slot.len,
+            (false, true) => self.free[i] = (slot.start, slot.len + self.free[i].1),
+            (false, false) => self.free.insert(i, (slot.start, slot.len)),
+        }
+    }
+
+    /// The largest span one allocation could get right now.
+    pub(crate) fn largest_free(&self) -> usize {
+        self.free.iter().map(|&(_, len)| len).max().unwrap_or(0)
+    }
+
+    /// Whether no span is handed out.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.capacity == 0 || self.free == [(0, self.capacity)]
+    }
+}
+
 /// One group connection's staging pool: a buffer registered in the
-/// connection's protection domain once, on first use, and reused by
-/// every unregistered read and write through the connection. This is
-/// what keeps steady-state operations off the registration path:
-/// registering and deregistering per operation costs kernel round
-/// trips and page pinning — tens of microseconds against the ~2 µs
-/// of the operation itself — and the pool pays it once per
-/// connection.
+/// connection's protection domain once, on first use, and shared by
+/// every unregistered read and write through the connection — each
+/// operation in flight owns a disjoint [`Slot`] of it, handed out by
+/// the pool's [`StagingAlloc`] and given back once the operation is
+/// done with it. This is what keeps steady-state operations off the
+/// registration path: registering and deregistering per operation
+/// costs kernel round trips and page pinning — tens of microseconds
+/// against the ~2 µs of the operation itself — and the pool pays it
+/// once per connection.
 #[derive(Debug)]
 pub(crate) struct Staging {
     /// The registration, in the connection's protection domain;
@@ -143,6 +226,8 @@ pub(crate) struct Staging {
     /// The staging buffer. Never resized or moved after the
     /// registration pins its address.
     pub(crate) buf: Vec<u8>,
+    /// Which spans of `buf` operations own.
+    pub(crate) alloc: StagingAlloc,
 }
 
 /// The RDMA connection of one group: established by the group's
@@ -159,13 +244,21 @@ pub(crate) struct GroupConnection {
     pub(crate) staging: Option<Staging>,
     pub(crate) connection: Option<rdma::Connection>,
     /// The capacity the pool is created with, from the provider's
-    /// configuration at creation time.
+    /// configuration at creation time. A pool of another size is
+    /// replaced by the first allocation that finds it idle.
     pub(crate) capacity: usize,
     /// Bumped whenever the connection is replaced (by a fresh session
     /// in [`RemoteMemorySession::join_and_fetch`]): the staging pool is
-    /// dropped with the old connection, and registered buffers see
-    /// the bump and re-register into the new connection's domain.
+    /// dropped with the old connection, registered buffers see the
+    /// bump and re-register into the new connection's domain, and
+    /// [`Pending`] operations of the old connection finish as
+    /// `ConnectionReset`.
     pub(crate) generation: u32,
+    /// Slots of operations nobody waits for any more (their wait
+    /// timed out): each is given back once its work request's
+    /// completion has been polled — until then the device may still
+    /// write into it.
+    pub(crate) abandoned: Vec<(u64, Slot)>,
 }
 
 impl GroupConnection {
@@ -184,6 +277,7 @@ impl GroupConnection {
             connection: None,
             capacity: clamp_staging_capacity(capacity),
             generation: 0,
+            abandoned: Vec::new(),
         }
     }
 
@@ -200,14 +294,215 @@ impl GroupConnection {
     ) -> io::Result<Staging> {
         let buf = vec![0u8; capacity];
         let mr = connection.register_addr(buf.as_ptr() as u64, buf.len())?;
-        Ok(Staging { mr, buf })
+        Ok(Staging {
+            mr,
+            buf,
+            alloc: StagingAlloc::new(capacity),
+        })
+    }
+
+    /// The staging pool, created now if this is the connection's
+    /// first staged operation — or re-created at the configured
+    /// capacity if it has another size and no operation owns a span
+    /// of it.
+    fn staging(&mut self) -> io::Result<&mut Staging> {
+        let conn = self.connection.as_ref().ok_or_else(no_connection)?;
+        if self
+            .staging
+            .as_ref()
+            .is_some_and(|stage| stage.buf.len() != self.capacity && stage.alloc.is_idle())
+        {
+            self.staging = None;
+        }
+        if self.staging.is_none() {
+            self.staging = Some(Self::create_staging(conn, self.capacity)?);
+        }
+        Ok(self.staging.as_mut().expect("the staging pool was just created"))
+    }
+
+    /// Give back the slots of abandoned operations whose completions
+    /// have been polled since.
+    fn sweep(&mut self) {
+        let Self {
+            staging,
+            connection,
+            abandoned,
+            ..
+        } = self;
+        let (Some(conn), Some(stage)) = (connection.as_ref(), staging.as_mut()) else {
+            return;
+        };
+        abandoned.retain(|&(wr_id, slot)| {
+            let outstanding = conn.is_outstanding(wr_id);
+            if !outstanding {
+                stage.alloc.free(slot);
+            }
+            outstanding
+        });
+    }
+
+    /// Drain the completions the connection holds right now (one
+    /// batch, without blocking) into its work request table, and give
+    /// back the slots of abandoned operations that completed.
+    pub(crate) fn poll(&mut self) -> io::Result<()> {
+        self.get()?.poll()?;
+        self.sweep();
+        Ok(())
+    }
+
+    /// Give `slot` back to the staging pool.
+    pub(crate) fn free_slot(&mut self, slot: Slot) {
+        if let Some(stage) = self.staging.as_mut() {
+            stage.alloc.free(slot);
+        }
+    }
+
+    /// The bytes of `slot` in the staging pool.
+    pub(crate) fn slot_bytes(&self, slot: Slot) -> &[u8] {
+        let stage = self
+            .staging
+            .as_ref()
+            .expect("a slot is only held while its staging pool exists");
+        &stage.buf[slot.start..slot.start + slot.len]
+    }
+
+    /// A staging slot of at most `want` bytes for one chunk of a
+    /// synchronous operation: the largest free span when the pool
+    /// cannot fit `want` whole. A pool fully owned by pending
+    /// operations is polled once for completions that free some; if
+    /// none does, the chunk fails with `WouldBlock`.
+    fn alloc_chunk(&mut self, want: usize) -> io::Result<Slot> {
+        self.staging()?;
+        self.sweep();
+        let mut largest = self.staging()?.alloc.largest_free();
+        if largest == 0 {
+            self.poll()?;
+            largest = self.staging()?.alloc.largest_free();
+        }
+        if largest == 0 {
+            return Err(staging_full());
+        }
+        let len = want.min(largest);
+        Ok(self.staging()?.alloc.alloc(len).expect("a span of that size is free"))
+    }
+
+    /// A staging slot of exactly `len` bytes for a submitted
+    /// operation: `InvalidInput` if the pool could never fit it,
+    /// `WouldBlock` if pending operations own too much of it right
+    /// now.
+    fn alloc_exact(&mut self, len: usize) -> io::Result<Slot> {
+        let capacity = self.staging()?.alloc.capacity();
+        if len > capacity {
+            return Err(invalid(format!(
+                "a submitted operation of {len} bytes exceeds the staging pool of {capacity} bytes: \
+                 use a RegisteredBuffer, the blocking method (which chunks), or a larger pool"
+            )));
+        }
+        self.sweep();
+        if let Some(slot) = self.staging()?.alloc.alloc(len) {
+            return Ok(slot);
+        }
+        self.poll()?;
+        self.staging()?.alloc.alloc(len).ok_or_else(staging_full)
+    }
+
+    /// After a failed wait on `wr_id`, settle its `slot`: given back
+    /// if the request is over, parked until its completion if the
+    /// device may still write into it.
+    fn settle_failed(&mut self, wr_id: u64, slot: Slot) {
+        let outstanding = self
+            .connection
+            .as_ref()
+            .is_some_and(|conn| conn.is_outstanding(wr_id));
+        if outstanding {
+            self.abandoned.push((wr_id, slot));
+        } else {
+            self.free_slot(slot);
+        }
+    }
+
+    /// Post a read of `len` bytes at `remote_addr` of the remote
+    /// machine, accessed with `rkey`, into a fresh staging slot of
+    /// exactly that size, without waiting: returns its work request
+    /// id and the slot, owned by the operation until it is finished.
+    pub(crate) fn submit_staged_read(
+        &mut self,
+        len: usize,
+        remote_addr: u64,
+        rkey: u32,
+    ) -> io::Result<(u64, Slot)> {
+        self.get()?;
+        if len == 0 {
+            return Err(invalid("cannot read zero bytes"));
+        }
+        let slot = self.alloc_exact(len)?;
+        let stage = self.staging.as_ref().expect("the slot's pool exists");
+        let posted = self
+            .get()?
+            .post_read(&stage.mr, slot.start, remote_addr, rkey, len);
+        match posted {
+            Ok(wr_id) => Ok((wr_id, slot)),
+            Err(e) => {
+                self.free_slot(slot);
+                Err(e)
+            }
+        }
+    }
+
+    /// Post a write of the `len` readable bytes at `src` to
+    /// `remote_addr` of the remote machine, accessed with `rkey`,
+    /// without waiting: returns its work request id and the staging
+    /// slot it owns until it is finished — none for a write within
+    /// the inline budget, which travels straight from `src`. Either
+    /// way `src` is free again once this returns: the payload is
+    /// copied into the slot, or into the request, before posting.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees `len` readable bytes at `src` for the
+    /// duration of the call.
+    pub(crate) fn submit_staged_write(
+        &mut self,
+        src: *const u8,
+        len: usize,
+        remote_addr: u64,
+        rkey: u32,
+    ) -> io::Result<(u64, Option<Slot>)> {
+        let conn = self.get()?;
+        if len == 0 {
+            return Err(invalid("cannot write zero bytes"));
+        }
+        if len <= conn.inline_cap() {
+            let wr_id = conn.post_write_inline(src as u64, remote_addr, rkey, len)?;
+            return Ok((wr_id, None));
+        }
+        let slot = self.alloc_exact(len)?;
+        let stage = self.staging.as_mut().expect("the slot's pool exists");
+        // SAFETY: the caller's `src` spans `len` readable bytes, and
+        // the slot is `len` bytes of the pool this operation owns.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, stage.buf.as_mut_ptr().add(slot.start), len)
+        };
+        let stage = self.staging.as_ref().expect("the slot's pool exists");
+        let posted = self
+            .get()?
+            .post_write(&stage.mr, slot.start, remote_addr, rkey, len);
+        match posted {
+            Ok(wr_id) => Ok((wr_id, Some(slot))),
+            Err(e) => {
+                self.free_slot(slot);
+                Err(e)
+            }
+        }
     }
 
     /// Read `len` bytes at `remote_addr` of the remote machine,
-    /// accessed with `rkey`, into the `len` writable bytes at `dst`.
+    /// accessed with `rkey`, into the `len` writable bytes at `dst`,
+    /// and wait for it.
     ///
     /// The read lands in the staging pool and is copied to `dst`, in
-    /// pool-sized chunks when `len` exceeds the pool.
+    /// chunks when `len` exceeds the free span of the pool — which
+    /// pending submitted operations may share.
     ///
     /// # Safety
     ///
@@ -220,45 +515,49 @@ impl GroupConnection {
         remote_addr: u64,
         rkey: u32,
     ) -> io::Result<()> {
-        // Split borrows: the loop posts through the connection and
-        // reads the pool in the same iteration.
-        let Self {
-            staging,
-            connection,
-            capacity,
-            ..
-        } = self;
         // No connection first, then the zero-length rejection the low
         // level layer applies — the failure order of the operations
         // before the staging pool existed.
-        let conn = connection.as_ref().ok_or_else(no_connection)?;
+        self.get()?;
         if len == 0 {
             return Err(invalid("cannot read zero bytes"));
         }
-        if staging.is_none() {
-            *staging = Some(Self::create_staging(conn, *capacity)?);
-        }
-        let stage = staging.as_ref().expect("the staging pool was just created");
-        let capacity = stage.buf.len();
         let mut done = 0;
         while done < len {
-            let chunk = (len - done).min(capacity);
-            conn.read(&stage.mr, remote_addr + done as u64, rkey, chunk)?;
+            let slot = self.alloc_chunk(len - done)?;
+            let stage = self.staging.as_ref().expect("the slot's pool exists");
+            let conn = self.get()?;
+            let outcome = conn
+                .post_read(&stage.mr, slot.start, remote_addr + done as u64, rkey, slot.len)
+                .and_then(|wr_id| {
+                    conn.wait(wr_id, "read")
+                        .map_err(|e| io::Error::new(e.kind(), WaitFailed { wr_id, cause: e }))
+                });
+            if let Err(e) = outcome {
+                return Err(self.chunk_failed(slot, e));
+            }
             // SAFETY: the caller's `dst` spans `len` writable bytes,
-            // and the read just filled the first `chunk` bytes of the
-            // pool.
-            unsafe { std::ptr::copy_nonoverlapping(stage.buf.as_ptr(), dst.add(done), chunk) };
-            done += chunk;
+            // and the read just filled the slot's `slot.len` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.slot_bytes(slot).as_ptr(),
+                    dst.add(done),
+                    slot.len,
+                )
+            };
+            self.free_slot(slot);
+            done += slot.len;
         }
         Ok(())
     }
 
     /// Write the `len` readable bytes at `src` to `remote_addr` of
-    /// the remote machine, accessed with `rkey`.
+    /// the remote machine, accessed with `rkey`, and wait for it.
     ///
     /// Writes within the connection's inline budget travel straight
     /// from the caller's memory — no registration, no copy; larger
-    /// ones copy through the staging pool, in pool-sized chunks.
+    /// ones copy through the staging pool, in chunks when `len`
+    /// exceeds its free span.
     ///
     /// # Safety
     ///
@@ -271,13 +570,7 @@ impl GroupConnection {
         remote_addr: u64,
         rkey: u32,
     ) -> io::Result<()> {
-        let Self {
-            staging,
-            connection,
-            capacity,
-            ..
-        } = self;
-        let conn = connection.as_ref().ok_or_else(no_connection)?;
+        let conn = self.get()?;
         if len == 0 {
             return Err(invalid("cannot write zero bytes"));
         }
@@ -286,21 +579,324 @@ impl GroupConnection {
         if len <= conn.inline_cap() {
             return conn.write_inline(src as u64, remote_addr, rkey, len);
         }
-        if staging.is_none() {
-            *staging = Some(Self::create_staging(conn, *capacity)?);
-        }
-        let stage = staging.as_mut().expect("the staging pool was just created");
-        let capacity = stage.buf.len();
         let mut done = 0;
         while done < len {
-            let chunk = (len - done).min(capacity);
-            // SAFETY: the caller's `src` spans `len` readable bytes.
-            unsafe { std::ptr::copy_nonoverlapping(src.add(done), stage.buf.as_mut_ptr(), chunk) };
-            conn.write(&stage.mr, remote_addr + done as u64, rkey, chunk)?;
-            done += chunk;
+            let slot = self.alloc_chunk(len - done)?;
+            let stage = self.staging.as_mut().expect("the slot's pool exists");
+            // SAFETY: the caller's `src` spans `len` readable bytes,
+            // and the slot is `slot.len` bytes of the pool.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(done),
+                    stage.buf.as_mut_ptr().add(slot.start),
+                    slot.len,
+                )
+            };
+            let stage = self.staging.as_ref().expect("the slot's pool exists");
+            let conn = self.get()?;
+            let outcome = conn
+                .post_write(&stage.mr, slot.start, remote_addr + done as u64, rkey, slot.len)
+                .and_then(|wr_id| {
+                    conn.wait(wr_id, "write")
+                        .map_err(|e| io::Error::new(e.kind(), WaitFailed { wr_id, cause: e }))
+                });
+            if let Err(e) = outcome {
+                return Err(self.chunk_failed(slot, e));
+            }
+            self.free_slot(slot);
+            done += slot.len;
         }
         Ok(())
     }
+
+    /// A chunk's post or wait failed: settle its slot — parked if the
+    /// device may still use it (a wait that gave up), given back
+    /// otherwise — and return the error the caller sees, unwrapped
+    /// from the [`WaitFailed`] marker.
+    fn chunk_failed(&mut self, slot: Slot, e: io::Error) -> io::Error {
+        if !e.get_ref().is_some_and(|inner| inner.is::<WaitFailed>()) {
+            // The post itself failed: nothing reached the device.
+            self.free_slot(slot);
+            return e;
+        }
+        let wait = e
+            .into_inner()
+            .and_then(|inner| inner.downcast::<WaitFailed>().ok())
+            .expect("the marker was just seen");
+        self.settle_failed(wait.wr_id, slot);
+        wait.cause
+    }
+}
+
+/// A wait on work request `wr_id` failed with `cause`: the marker
+/// [`GroupConnection::chunk_failed`] tells a failed wait — whose
+/// slot the device may still be using — from a failed post by.
+#[derive(Debug)]
+struct WaitFailed {
+    wr_id: u64,
+    cause: io::Error,
+}
+
+impl fmt::Display for WaitFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+
+impl std::error::Error for WaitFailed {}
+
+/// The error a submitted staged operation reports when pending
+/// operations own too much of the staging pool for it right now.
+fn staging_full() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "the staging pool is held by pending operations: finish some first",
+    )
+}
+
+/// The error a [`Pending`] operation reports when its connection was
+/// replaced while it was in flight.
+fn connection_replaced() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "the group's connection was replaced while the operation was in flight",
+    )
+}
+
+/// An operation in flight: posted to the device, its outcome not yet
+/// collected.
+///
+/// Returned by the `submit_*` methods of [`RemoteMemoryRegion`];
+/// collect the outcome — `R`, the same value the blocking counterpart
+/// returns — with [`Self::wait`], or many at once with [`wait_all`].
+/// Operations submitted back to back are in flight together: the
+/// device runs them in parallel, and one wait collects them all.
+///
+/// The handle borrows what the operation writes into or reads from
+/// (`'a`) until it is collected. Dropping it uncollected waits for
+/// the operation's completion — bounded by the library's 10-second
+/// completion timeout — and discards the outcome, so a dropped
+/// handle never leaves the device using memory the caller got back.
+/// (Leaking it with `mem::forget` is safe but leaks its share of the
+/// staging pool; for a registered buffer, the device may still be
+/// using the buffer after the borrow ends.)
+#[must_use = "an operation's outcome is only known once it is collected with `wait` or `wait_all`"]
+pub struct Pending<'a, R> {
+    /// The connection slot the operation was posted through.
+    connection: Rc<RefCell<GroupConnection>>,
+    /// Its work request.
+    wr_id: u64,
+    /// The connection generation it was posted under: a replaced
+    /// connection knows nothing of the request.
+    generation: u32,
+    /// The staging slot it owns, if it is staged.
+    slot: Option<Slot>,
+    /// Turns the completed operation into its value, given the slot's
+    /// bytes (empty for an unstaged operation); `None` once the
+    /// outcome was collected or abandoned.
+    finish: Option<Box<dyn FnOnce(&[u8]) -> R + 'a>>,
+}
+
+impl<'a, R> Pending<'a, R> {
+    fn new(
+        connection: Rc<RefCell<GroupConnection>>,
+        wr_id: u64,
+        generation: u32,
+        slot: Option<Slot>,
+        finish: Box<dyn FnOnce(&[u8]) -> R + 'a>,
+    ) -> Self {
+        Self {
+            connection,
+            wr_id,
+            generation,
+            slot,
+            finish: Some(finish),
+        }
+    }
+
+    /// Collect the outcome if the operation's completion has been
+    /// polled; `None` while it is in flight. Must not be called once
+    /// the outcome was collected.
+    fn try_collect(&mut self) -> Option<io::Result<R>> {
+        let mut gc = self.connection.borrow_mut();
+        if gc.generation != self.generation || gc.connection.is_none() {
+            // The slot went with the old connection's pool.
+            self.slot = None;
+            self.finish = None;
+            return Some(Err(connection_replaced()));
+        }
+        let outcome = gc.get().ok()?.take(self.wr_id)?;
+        let finish = self.finish.take().expect("the outcome is collected once");
+        let result = match outcome {
+            Ok(()) => {
+                let bytes = match self.slot {
+                    Some(slot) => gc.slot_bytes(slot),
+                    None => &[],
+                };
+                Ok(finish(bytes))
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(slot) = self.slot.take() {
+            gc.free_slot(slot);
+        }
+        Some(result)
+    }
+
+    /// Give up on the operation: its slot is parked until the
+    /// completion arrives, and the completion is dropped.
+    fn abandon(&mut self) {
+        self.finish = None;
+        let mut gc = self.connection.borrow_mut();
+        if gc.generation != self.generation {
+            self.slot = None;
+            return;
+        }
+        if let Ok(conn) = gc.get() {
+            conn.abandon(self.wr_id);
+        }
+        if let Some(slot) = self.slot.take() {
+            gc.settle_failed(self.wr_id, slot);
+        }
+    }
+
+    /// Whether the operation is over — its outcome ready to collect
+    /// without waiting. Polls the connection once.
+    pub fn is_complete(&self) -> bool {
+        let mut gc = self.connection.borrow_mut();
+        if gc.generation != self.generation {
+            return true;
+        }
+        // A failed poll leaves the outcome to `wait`, which reports it.
+        let _ = gc.poll();
+        gc.get().map_or(true, |conn| !conn.is_outstanding(self.wr_id))
+    }
+
+    /// Wait for the operation and return its outcome — what the
+    /// blocking counterpart of the `submit_*` method returns.
+    ///
+    /// Fails with `TimedOut` if the device reports no completion
+    /// within the library's completion timeout (10 seconds).
+    pub fn wait(mut self) -> io::Result<R> {
+        self.wait_inner()
+    }
+
+    fn wait_inner(&mut self) -> io::Result<R> {
+        let deadline = Instant::now() + rdma::POLL_TIMEOUT;
+        let mut polls: u32 = 0;
+        loop {
+            if let Some(result) = self.try_collect() {
+                return result;
+            }
+            let polled = self.connection.borrow_mut().poll();
+            if let Err(e) = polled {
+                self.abandon();
+                return Err(e);
+            }
+            // The clock is only read every so often (see
+            // `rdma::Connection::wait`).
+            polls = polls.wrapping_add(1);
+            if polls & 127 == 0 && Instant::now() >= deadline {
+                self.abandon();
+                return Err(timed_out());
+            }
+        }
+    }
+}
+
+impl<R> Drop for Pending<'_, R> {
+    fn drop(&mut self) {
+        if self.finish.is_some() {
+            let _ = self.wait_inner();
+        }
+    }
+}
+
+impl<R> fmt::Debug for Pending<'_, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending")
+            .field("wr_id", &self.wr_id)
+            .field("generation", &self.generation)
+            .field("slot", &self.slot)
+            .field("collected", &self.finish.is_none())
+            .finish()
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for the RDMA operation's completion",
+    )
+}
+
+/// Wait for every operation in `handles` and return their outcomes,
+/// in the same order.
+///
+/// The operations are already in flight together — submitted back to
+/// back, possibly through different connections and sessions — so
+/// the wait costs the slowest of them, not their sum. Each pass polls
+/// every distinct connection once, then collects whatever completed.
+/// Operations still in flight after the library's completion timeout
+/// (10 seconds) fail with `TimedOut`; a connection whose polling
+/// fails fails the operations posted through it.
+///
+/// For operations with different result types, call it once per
+/// type: every operation is in flight from its submission, so the
+/// grouping costs no parallelism.
+pub fn wait_all<'a, R>(handles: impl IntoIterator<Item = Pending<'a, R>>) -> Vec<io::Result<R>> {
+    let mut handles: Vec<Pending<'a, R>> = handles.into_iter().collect();
+    let mut results: Vec<Option<io::Result<R>>> = handles.iter().map(|_| None).collect();
+    // The distinct connections, each polled once per pass.
+    let mut connections: Vec<Rc<RefCell<GroupConnection>>> = Vec::new();
+    for handle in &handles {
+        if !connections.iter().any(|c| Rc::ptr_eq(c, &handle.connection)) {
+            connections.push(Rc::clone(&handle.connection));
+        }
+    }
+    let deadline = Instant::now() + rdma::POLL_TIMEOUT;
+    let mut remaining = handles.len();
+    let mut polls: u32 = 0;
+    loop {
+        for (handle, result) in handles.iter_mut().zip(results.iter_mut()) {
+            if result.is_none() {
+                if let Some(outcome) = handle.try_collect() {
+                    *result = Some(outcome);
+                    remaining -= 1;
+                }
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+        for connection in &connections {
+            let polled = connection.borrow_mut().poll();
+            if let Err(e) = polled {
+                // Fail every operation still waiting on this connection.
+                for (handle, result) in handles.iter_mut().zip(results.iter_mut()) {
+                    if result.is_none() && Rc::ptr_eq(&handle.connection, connection) {
+                        handle.abandon();
+                        *result = Some(Err(io::Error::new(e.kind(), e.to_string())));
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        polls = polls.wrapping_add(1);
+        if remaining > 0 && polls & 127 == 0 && Instant::now() >= deadline {
+            for (handle, result) in handles.iter_mut().zip(results.iter_mut()) {
+                if result.is_none() {
+                    handle.abandon();
+                    *result = Some(Err(timed_out()));
+                }
+            }
+            break;
+        }
+    }
+    results
+        .into_iter()
+        .map(|result| result.expect("every operation has an outcome"))
+        .collect()
 }
 
 /// The session's cache entry for one region: the identity and
@@ -600,11 +1196,7 @@ impl RemoteMemoryRegion {
         count: usize,
         buf: &mut RegisteredBuffer<T>,
     ) -> io::Result<()> {
-        let (byte_offset, byte_len) = self.registered_span::<T>("read", offset, count, buf)?;
-        let mr = buf.registered()?;
-        let slot = buf.connection.borrow_mut();
-        let conn = slot.get()?;
-        conn.read(&mr, self.remote_addr + byte_offset, self.rkey, byte_len)
+        self.submit_read_into_registered(offset, count, buf)?.wait()
     }
 
     /// Write the first `count` elements of `buf` to the remote region
@@ -621,20 +1213,275 @@ impl RemoteMemoryRegion {
         count: usize,
         buf: &RegisteredBuffer<T>,
     ) -> io::Result<()> {
-        let (byte_offset, byte_len) = self.registered_span::<T>("write", offset, count, buf)?;
-        let mr = buf.registered()?;
-        let slot = buf.connection.borrow_mut();
-        let conn = slot.get()?;
-        if byte_len <= conn.inline_cap() {
-            conn.write_inline(
-                buf.buf.as_ptr() as u64,
-                self.remote_addr + byte_offset,
-                self.rkey,
-                byte_len,
-            )
-        } else {
-            conn.write(&mr, self.remote_addr + byte_offset, self.rkey, byte_len)
+        self.submit_write_from_registered(offset, count, buf)?.wait()
+    }
+
+    /// Submit the read [`Self::read`] performs, without waiting for
+    /// it: the returned [`Pending`] yields the new buffer.
+    ///
+    /// The same checks as [`Self::read`], made before anything is
+    /// posted. The data lands in a slot of the group connection's
+    /// staging pool, which the operation owns until it is collected:
+    /// a read larger than the pool fails with `InvalidInput` (the
+    /// blocking [`Self::read`] chunks it instead), and one that does
+    /// not fit beside the pool's other pending operations fails with
+    /// `WouldBlock`.
+    pub fn submit_read(&self, offset: u64, size: usize) -> io::Result<Pending<'static, Vec<u8>>> {
+        if offset.saturating_add(size as u64) > self.size as u64 {
+            return Err(invalid(format!(
+                "read of {size} bytes at offset {offset} exceeds the region of {} bytes",
+                self.size
+            )));
         }
+        self.submit_staged_read(self.remote_addr + offset, size, Box::new(|bytes: &[u8]| bytes.to_vec()))
+    }
+
+    /// Submit the read [`Self::read_into`] performs, without waiting
+    /// for it: `buf` is filled when the [`Pending`] is collected.
+    ///
+    /// The same checks as [`Self::read_into`] and the same staging
+    /// rules as [`Self::submit_read`].
+    pub fn submit_read_into<'a>(
+        &self,
+        offset: u64,
+        size: usize,
+        buf: &'a mut [u8],
+    ) -> io::Result<Pending<'a, ()>> {
+        if size > buf.len() {
+            return Err(invalid(format!(
+                "read of {size} bytes exceeds the buffer of {} bytes",
+                buf.len()
+            )));
+        }
+        if offset.saturating_add(size as u64) > self.size as u64 {
+            return Err(invalid(format!(
+                "read of {size} bytes at offset {offset} exceeds the region of {} bytes",
+                self.size
+            )));
+        }
+        self.submit_staged_read(
+            self.remote_addr + offset,
+            size,
+            Box::new(move |bytes: &[u8]| buf[..bytes.len()].copy_from_slice(bytes)),
+        )
+    }
+
+    /// Submit the read [`Self::read_typed`] performs, without waiting
+    /// for it: the returned [`Pending`] yields the new `Vec`.
+    ///
+    /// The same checks as [`Self::read_typed`] and the same staging
+    /// rules as [`Self::submit_read`].
+    pub fn submit_read_typed<T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+    ) -> io::Result<Pending<'static, Vec<T>>> {
+        let (byte_offset, byte_len) = self.typed_span::<T>("read", offset, count)?;
+        self.submit_staged_read(
+            self.remote_addr + byte_offset,
+            byte_len,
+            Box::new(move |bytes: &[u8]| {
+                let mut buffer = Vec::<T>::with_capacity(count);
+                // SAFETY: `buffer`'s allocation spans `count` elements
+                // of `T` — `bytes.len()` (the read's `byte_len`) bytes
+                // — every one of which the copy initializes, and every
+                // bit pattern is a valid `T` by the `RemoteSafe`
+                // contract.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        buffer.as_mut_ptr() as *mut u8,
+                        bytes.len(),
+                    );
+                    buffer.set_len(count);
+                }
+                buffer
+            }),
+        )
+    }
+
+    /// Submit the read [`Self::read_into_typed`] performs, without
+    /// waiting for it: `buf` is filled when the [`Pending`] is
+    /// collected.
+    ///
+    /// The same checks as [`Self::read_into_typed`] and the same
+    /// staging rules as [`Self::submit_read`].
+    pub fn submit_read_into_typed<'a, T: RemoteSafe>(
+        &self,
+        offset: u64,
+        buf: &'a mut [T],
+    ) -> io::Result<Pending<'a, ()>> {
+        let (byte_offset, byte_len) = self.typed_span::<T>("read", offset, buf.len())?;
+        self.submit_staged_read(
+            self.remote_addr + byte_offset,
+            byte_len,
+            Box::new(move |bytes: &[u8]| {
+                // SAFETY: `buf` is `buf.len()` valid `T`s — `bytes.len()`
+                // writable bytes — and every bit pattern is a valid `T`
+                // by the `RemoteSafe` contract.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        buf.as_mut_ptr() as *mut u8,
+                        bytes.len(),
+                    )
+                }
+            }),
+        )
+    }
+
+    /// Submit the write [`Self::write`] performs, without waiting for
+    /// it.
+    ///
+    /// The same checks as [`Self::write`], made before anything is
+    /// posted. `buf` is not borrowed past this call: a write within
+    /// the inline budget carries the payload in the request itself,
+    /// and a larger one is copied into a staging slot — with the
+    /// staging rules of [`Self::submit_read`].
+    pub fn submit_write(&self, offset: u64, buf: &[u8]) -> io::Result<Pending<'static, ()>> {
+        if offset.saturating_add(buf.len() as u64) > self.size as u64 {
+            return Err(invalid(format!(
+                "write of {} bytes at offset {offset} exceeds the region of {} bytes",
+                buf.len(),
+                self.size
+            )));
+        }
+        // SAFETY: `buf` spans `buf.len()` readable bytes.
+        self.submit_staged_write(buf.as_ptr(), buf.len(), self.remote_addr + offset)
+    }
+
+    /// Submit the write [`Self::write_typed`] performs, without
+    /// waiting for it.
+    ///
+    /// The same checks as [`Self::write_typed`] and the same rules as
+    /// [`Self::submit_write`].
+    pub fn submit_write_typed<T: RemoteSafe>(
+        &self,
+        offset: u64,
+        buf: &[T],
+    ) -> io::Result<Pending<'static, ()>> {
+        let (byte_offset, byte_len) = self.typed_span::<T>("write", offset, buf.len())?;
+        // SAFETY: `buf` is `buf.len()` valid `T`s — `byte_len`
+        // readable bytes.
+        self.submit_staged_write(buf.as_ptr() as *const u8, byte_len, self.remote_addr + byte_offset)
+    }
+
+    /// Submit the zero-copy read [`Self::read_into_registered`]
+    /// performs, without waiting for it: the device writes straight
+    /// into `buf`, which the returned [`Pending`] borrows until it is
+    /// collected.
+    ///
+    /// The same checks as [`Self::read_into_registered`], made before
+    /// anything is posted. No staging is involved, so the pool sets
+    /// no limit: only the connection's queue depth
+    /// ([`crate::rdma::QUEUE_DEPTH`] operations in flight) does.
+    pub fn submit_read_into_registered<'a, T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+        buf: &'a mut RegisteredBuffer<T>,
+    ) -> io::Result<Pending<'a, ()>> {
+        let (byte_offset, byte_len) = self.registered_span::<T>("read", offset, count, buf)?;
+        let (wr_id, generation) = {
+            let mr = buf.registered()?;
+            let slot = buf.connection.borrow();
+            let conn = slot.get()?;
+            let wr_id = conn.post_read(&mr, 0, self.remote_addr + byte_offset, self.rkey, byte_len)?;
+            (wr_id, slot.generation)
+        };
+        let connection = Rc::clone(&buf.connection);
+        Ok(Pending::new(
+            connection,
+            wr_id,
+            generation,
+            None,
+            // Holds the buffer's exclusive borrow until collection.
+            Box::new(move |_: &[u8]| {
+                let _ = buf;
+            }),
+        ))
+    }
+
+    /// Submit the zero-copy write [`Self::write_from_registered`]
+    /// performs, without waiting for it: the device reads straight out
+    /// of `buf`, which the returned [`Pending`] borrows until it is
+    /// collected (a write within the inline budget is copied into the
+    /// request at posting, but the borrow is kept all the same).
+    ///
+    /// The same checks as [`Self::write_from_registered`] and the same
+    /// limits as [`Self::submit_read_into_registered`].
+    pub fn submit_write_from_registered<'a, T: RemoteSafe>(
+        &self,
+        offset: u64,
+        count: usize,
+        buf: &'a RegisteredBuffer<T>,
+    ) -> io::Result<Pending<'a, ()>> {
+        let (byte_offset, byte_len) = self.registered_span::<T>("write", offset, count, buf)?;
+        let (wr_id, generation) = {
+            let mr = buf.registered()?;
+            let slot = buf.connection.borrow();
+            let conn = slot.get()?;
+            let remote = self.remote_addr + byte_offset;
+            // Inline saves the device one trip to the buffer's memory.
+            let wr_id = if byte_len <= conn.inline_cap() {
+                conn.post_write_inline(buf.buf.as_ptr() as u64, remote, self.rkey, byte_len)?
+            } else {
+                conn.post_write(&mr, 0, remote, self.rkey, byte_len)?
+            };
+            (wr_id, slot.generation)
+        };
+        Ok(Pending::new(
+            Rc::clone(&buf.connection),
+            wr_id,
+            generation,
+            None,
+            Box::new(move |_: &[u8]| {
+                let _ = buf;
+            }),
+        ))
+    }
+
+    /// Post a staged read of `len` bytes at `remote_addr` through the
+    /// region's connection, to be turned into its value by `finish`.
+    fn submit_staged_read<'a, R>(
+        &self,
+        remote_addr: u64,
+        len: usize,
+        finish: Box<dyn FnOnce(&[u8]) -> R + 'a>,
+    ) -> io::Result<Pending<'a, R>> {
+        let mut slot = self.connection.borrow_mut();
+        let (wr_id, staged) = slot.submit_staged_read(len, remote_addr, self.rkey)?;
+        let generation = slot.generation;
+        drop(slot);
+        Ok(Pending::new(
+            Rc::clone(&self.connection),
+            wr_id,
+            generation,
+            Some(staged),
+            finish,
+        ))
+    }
+
+    /// Post a staged (or inline) write of the `len` bytes at `src` to
+    /// `remote_addr` through the region's connection. The caller
+    /// guarantees `len` readable bytes at `src` for the call.
+    fn submit_staged_write(
+        &self,
+        src: *const u8,
+        len: usize,
+        remote_addr: u64,
+    ) -> io::Result<Pending<'static, ()>> {
+        let mut slot = self.connection.borrow_mut();
+        let (wr_id, staged) = slot.submit_staged_write(src, len, remote_addr, self.rkey)?;
+        let generation = slot.generation;
+        drop(slot);
+        Ok(Pending::new(
+            Rc::clone(&self.connection),
+            wr_id,
+            generation,
+            staged,
+            Box::new(|_: &[u8]| ()),
+        ))
     }
 
     /// The checks the registered-buffer operations share: the buffer
@@ -855,16 +1702,20 @@ impl RemoteMemorySession {
     /// Change the staging-pool capacity, in bytes, for every group.
     ///
     /// Existing pools are dropped — deregistered — and re-created
-    /// lazily by the next operation through them, at the new size;
-    /// groups that have not run a session yet pick the capacity up
-    /// when they do.
+    /// lazily by the next operation through them, at the new size; a
+    /// pool that pending submitted operations still own spans of is
+    /// kept until the first operation that finds it idle, so the
+    /// device never loses memory it is using. Groups that have not
+    /// run a session yet pick the capacity up when they do.
     pub fn set_staging_capacity(&self, bytes: usize) {
         let capacity = clamp_staging_capacity(bytes);
         self.staging_capacity.set(capacity);
         for connection in self.connections.borrow().values() {
             let mut slot = connection.borrow_mut();
             slot.capacity = capacity;
-            slot.staging = None;
+            if slot.staging.as_ref().is_some_and(|stage| stage.alloc.is_idle()) {
+                slot.staging = None;
+            }
         }
     }
 
@@ -1068,6 +1919,7 @@ impl RemoteMemorySession {
             // which is what makes registered buffers re-register
             // on their next use.
             slot.staging = None;
+            slot.abandoned.clear();
             slot.connection = Some(conn);
             slot.capacity = self.staging_capacity.get();
             slot.generation = slot.generation.wrapping_add(1);

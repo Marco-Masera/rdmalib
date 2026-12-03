@@ -102,6 +102,8 @@ region.write_typed(10, to_write);
 Every read and write above passes through a small internal scratch buffer, causing one extra local copy per operation.
 An application that accesses a region at high frequency can skip it: register a buffer **once** with `register_buffer_typed`, and the *registered* APIs read and write the remote memory straight into and out of it, with no copy per operation.
 
+**Round trips per operation.** A registered read or write is one RDMA operation of any size up to 4 GiB. The other reads and writes take one operation per staging-pool-sized chunk (1 MiB by default, see `with_staging_capacity`): an operation up to that size is one round trip, and a larger one runs its chunks one after another, each copied once.
+
 The registration pins the buffer's pages, and the buffer follows the group's connection across its re-establishments — it re-registers itself on first use, so recoveries need no bookkeeping.
 
 ```rust
@@ -113,6 +115,28 @@ let mut buf = remote_memory.register_buffer_typed(
 region.read_into_registered(0, 16, &mut buf)?;   // remote data lands directly in buf
 region.write_from_registered(0, 16, &buf)?;      // remote memory is written directly from it
 ```
+
+## Parallel operations: submit and wait_all
+
+Every read and write above blocks until its operation completes. To run several operations **in parallel** — on regions of the same session, or of different sessions — submit them first and collect them afterwards: each blocking method has a `submit_*` counterpart that posts the operation and returns a `Pending` handle without waiting.
+
+```rust
+// N registered buffers, one per region
+let mut handles = Vec::new();
+for (region, buf) in regions.iter().zip(bufs.iter_mut()) {
+    handles.push(region.submit_read_into_registered(0, 16, buf)?);
+}
+// All N reads are in flight together: the wait costs the slowest one, not their sum.
+for result in rdmalib::wait_all(handles) {
+    result?;
+}
+```
+
+- **Same results as the blocking methods.** A `Pending<R>` yields exactly what the blocking counterpart returns: `submit_read_into` → `()`, `submit_read_typed` → `Vec<T>`, and so on. Collect one with `handle.wait()`, or many at once with `rdmalib::wait_all(handles)`, which returns the outcomes in the same order. The blocking methods are themselves submit + wait.
+- **Borrows.** A handle borrows the buffer the operation fills (`submit_read_into`) or reads from (the registered variants) until it is collected. Writes from plain slices (`submit_write`, `submit_write_typed`) copy the payload at submission, so they borrow nothing.
+- **Dropping a handle uncollected** waits for the operation's completion and discards the outcome: the device is never left using memory you got back.
+- **Limits.** A connection holds up to `rdmalib::rdma::QUEUE_DEPTH` (128) operations in flight; posting past that first waits for room. Submitted reads and writes that go through the staging pool (the non-registered ones, except small inline writes) each own a slice of the pool until collected: an operation larger than the whole pool fails with `InvalidInput` (the blocking method splits it into chunks instead), and one that doesn't fit beside the other pending operations fails with `WouldBlock`. The registered variants use no pool space, so the queue depth is their only limit.
+- `wait_all` takes handles of one result type. For a mix, call it once per type: every operation is in flight from its submission, so grouping them costs no parallelism.
 
 ## Revocable access
 
@@ -140,6 +164,7 @@ classify (`rdmalib::is_remote_access`; the flush that follows a
 failed queue pair is `rdmalib::is_flushed`) instead of the region
 vanishing from its catalog. 
 A revocation kills the queue pair. A client that gets its permissions back must re-establish it with `reader.reconnect(group)`.
+Every other operation in flight on that connection at the time — on any region of the group — then fails as a flush (`rdmalib::is_flushed`), and is retried after the reconnect. Handles submitted before a reconnect fail with `ConnectionReset`.
 
 ```rust
 // A client registers in group 5

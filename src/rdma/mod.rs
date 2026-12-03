@@ -74,9 +74,10 @@
 //! ```
 
 mod verbs;
+pub(crate) mod wr_table;
 
 pub use verbs::{
     CompletionError, CompletionStatus, Connection, Listener, MemoryRegion, MemoryWindow,
-    ProtectionDomain, is_flushed, is_remote_access, is_remote_op,
+    ProtectionDomain, QUEUE_DEPTH, is_flushed, is_remote_access, is_remote_op,
 };
-pub(crate) use verbs::poll_readable;
+pub(crate) use verbs::{POLL_TIMEOUT, poll_readable};

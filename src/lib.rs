@@ -11,6 +11,11 @@
 //! two sides travels over TCP — [`RemoteMemorySession::join_and_fetch`]
 //! runs a group's session on the reader side, and the provider serves it
 //! from a background thread ([`SharedMemoryProvider::serve`]).
+//!
+//! Every client data operation blocks until it completes, and has a
+//! `submit_*` counterpart that posts it and returns a [`Pending`]
+//! handle instead: operations submitted back to back are in flight
+//! together, and [`wait_all`] collects them.
 
 pub mod rdma;
 
@@ -20,8 +25,8 @@ mod pod;
 mod providers;
 
 pub use clients::{
-    GetRegionError, RegionNotFound, RegisteredBuffer, RemoteMemoryProviderAddr, RemoteMemoryRegion,
-    RemoteMemorySession,
+    GetRegionError, Pending, RegionNotFound, RegisteredBuffer, RemoteMemoryProviderAddr,
+    RemoteMemoryRegion, RemoteMemorySession, wait_all,
 };
 pub use pod::RemoteSafe;
 pub use providers::{
