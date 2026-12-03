@@ -1,19 +1,43 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
 
-use crate::clients::{CachedRegion, GroupConnection, GroupSession, RegisteredBuffer};
+use crate::clients::{GroupConnection, GroupTuple, RegionEntry, RegisteredBuffer};
+use crate::meta::{Message, RegionDesc, TupleDesc};
 use crate::*;
 
-fn metadata(name: &str, id: u32, size: usize) -> RemoteMemoryRegionMetadata {
-    RemoteMemoryRegionMetadata {
-        name: name.into(),
+/// The catalog's description of a region named `name` (id `id`),
+/// shared as one-byte elements.
+fn desc(id: u32, name: &str) -> RegionDesc {
+    RegionDesc {
         id,
-        size,
+        name: name.into(),
+        size: 12288,
         elem_size: 1,
         elem_align: 1,
         elem_type: "u8".into(),
     }
+}
+
+/// The group's served tuple of the region `region_id`, at a fixed
+/// address and size, with the given rkey.
+fn tuple(region_id: u32, rkey: u32) -> TupleDesc {
+    TupleDesc {
+        region_id,
+        remote_addr: 0x1000,
+        size: 4096,
+        rkey,
+    }
+}
+
+/// The exchange of `group`'s session: the catalog, then the group's
+/// tuples.
+fn exchange(group: u32, regions: Vec<RegionDesc>, tuples: Vec<TupleDesc>) -> (Message, Message) {
+    (
+        Message::Metadata { regions },
+        Message::Tuples { group, tuples },
+    )
 }
 
 /// A region of 4096 bytes at 0x1000, shared as elements of the given
@@ -35,11 +59,13 @@ fn region(elem_size: u32, elem_align: u32, elem_type: &str) -> RemoteMemoryRegio
 #[test]
 fn provider_starts_empty() {
     let provider = RemoteMemorySession::new(RemoteMemoryProviderAddr::default());
-    assert!(provider.get_remote_mr_metadata().get_vec().is_empty());
-    assert!(
-        provider
-            .get_remote_mr(&metadata("missing", 0, 0), None)
-            .is_none()
+    // No session has ever run: the cache is empty, so no name is
+    // catalogued — and the error names what was looked up.
+    assert_eq!(
+        provider.find_remote_by_name("missing", 0).unwrap_err(),
+        GetRegionError::NotFound(RegionNotFound {
+            name: "missing".into()
+        })
     );
     // Nothing connects until a join_and_fetch, and one without a
     // reachable remote fails here.
@@ -62,38 +88,48 @@ fn reconnect_runs_the_session_itself() {
 }
 
 #[test]
-fn lookup_by_metadata_and_group() {
+fn lookup_by_name_and_group() {
     let provider = RemoteMemorySession::new(RemoteMemoryProviderAddr::default());
-    let heap = metadata("heap", 7, 12288);
-    provider.metadata.borrow_mut().push(heap.clone());
+    // A region named "heap" (id 7), bound for groups 0 and 3 — each
+    // through its own tuple.
     provider.regions.borrow_mut().insert(
-        (heap.name.clone(), heap.id),
-        vec![
-            CachedRegion {
-                remote_addr: 0x1000,
-                size: 4096,
-                rkey: 1,
-                group: 0,
-                elem_size: 1,
-                elem_align: 1,
-                elem_type: "u8".into(),
-            },
-            CachedRegion {
-                remote_addr: 0x2000,
-                size: 8192,
-                rkey: 2,
-                group: 3,
-                elem_size: 8,
-                elem_align: 8,
-                elem_type: "u64".into(),
-            },
-        ],
+        "heap".into(),
+        RegionEntry {
+            id: 7,
+            elem_size: 1,
+            elem_align: 1,
+            elem_type: "u8".into(),
+            groups: HashMap::from([
+                (
+                    0,
+                    GroupTuple {
+                        remote_addr: 0x1000,
+                        size: 4096,
+                        rkey: 1,
+                    },
+                ),
+                (
+                    3,
+                    GroupTuple {
+                        remote_addr: 0x2000,
+                        size: 8192,
+                        rkey: 2,
+                    },
+                ),
+            ]),
+        },
     );
 
-    let any = provider.get_remote_mr(&heap, None).unwrap();
-    assert_eq!(any.group, 0);
+    // Each group resolves the name through its own binding, and the
+    // region reports the group used.
+    let zero = provider.find_remote_by_name("heap", 0).unwrap();
+    assert_eq!(
+        (zero.remote_addr, zero.size, zero.rkey, zero.group),
+        (0x1000, 4096, 1, 0)
+    );
+    assert_eq!((zero.elem_size, zero.elem_align), (1, 1));
 
-    let grouped = provider.get_remote_mr(&heap, Some(3)).unwrap();
+    let grouped = provider.find_remote_by_name("heap", 3).unwrap();
     assert_eq!(
         (
             grouped.remote_addr,
@@ -103,46 +139,144 @@ fn lookup_by_metadata_and_group() {
         ),
         (0x2000, 8192, 2, 3)
     );
-    assert_eq!((grouped.elem_size, grouped.elem_align), (8, 8));
 
-    assert!(provider.get_remote_mr(&heap, Some(7)).is_none());
-    // Same name, different id: a different region.
-    assert!(
-        provider
-            .get_remote_mr(&metadata("heap", 8, 12288), None)
-            .is_none()
+    // A group the region has no binding for: catalogued,
+    // unavailable — a join_and_fetch of the group is needed.
+    assert_eq!(
+        provider.find_remote_by_name("heap", 7).unwrap_err(),
+        GetRegionError::Unavailable {
+            name: "heap".into(),
+            group: 7
+        }
     );
-    assert_eq!(provider.get_remote_mr_metadata().get_vec(), &vec![heap]);
+    // Another name: simply not catalogued.
+    assert_eq!(
+        provider.find_remote_by_name("stack", 0).unwrap_err(),
+        GetRegionError::NotFound(RegionNotFound {
+            name: "stack".into()
+        })
+    );
 }
 
 #[test]
-fn catalog_find_by_name_and_get_vec() {
+fn ingest_serves_each_group_its_own_binding() {
     let provider = RemoteMemorySession::new(RemoteMemoryProviderAddr::default());
 
-    // An empty catalog finds nothing: the error names what was
-    // looked up.
+    // A first session of group 0: the catalog, and group 0's tuples.
+    provider
+        .ingest(0, exchange(0, vec![desc(7, "heap")], vec![tuple(7, 1)]))
+        .unwrap();
+    let region = provider.find_remote_by_name("heap", 0).unwrap();
     assert_eq!(
-        provider
-            .get_remote_mr_metadata()
-            .find_by_name("heap")
-            .unwrap_err(),
-        RegionNotFound {
-            name: "heap".into()
-        }
+        (region.remote_addr, region.size, region.rkey, region.group),
+        (0x1000, 4096, 1, 0)
     );
 
-    let heap = metadata("heap", 7, 12288);
-    provider.metadata.borrow_mut().push(heap.clone());
-
-    let catalog = provider.get_remote_mr_metadata();
-    assert_eq!(catalog.find_by_name("heap").unwrap(), &heap);
+    // A session of group 3 over the same catalog: another binding
+    // of the same region, group 0's untouched.
+    provider
+        .ingest(3, exchange(3, vec![desc(7, "heap")], vec![tuple(7, 2)]))
+        .unwrap();
+    let grouped = provider.find_remote_by_name("heap", 3).unwrap();
     assert_eq!(
-        catalog.find_by_name("missing").unwrap_err(),
-        RegionNotFound {
-            name: "missing".into()
+        (grouped.remote_addr, grouped.rkey, grouped.group),
+        (0x1000, 2, 3)
+    );
+    assert_eq!(provider.find_remote_by_name("heap", 0).unwrap().rkey, 1);
+
+    // A refresh of group 0 whose exchange serves no tuple for the
+    // region: the group's binding is gone, the region remaining
+    // catalogued for the other group.
+    provider
+        .ingest(0, exchange(0, vec![desc(7, "heap")], vec![]))
+        .unwrap();
+    assert_eq!(
+        provider.find_remote_by_name("heap", 0).unwrap_err(),
+        GetRegionError::Unavailable {
+            name: "heap".into(),
+            group: 0
         }
     );
-    assert_eq!(catalog.get_vec(), &vec![heap]);
+    assert!(provider.find_remote_by_name("heap", 3).is_ok());
+
+    // A re-request carrying a rotated rkey (the re-granted window
+    // path): the group's binding is replaced, not duplicated.
+    provider
+        .ingest(3, exchange(3, vec![desc(7, "heap")], vec![tuple(7, 9)]))
+        .unwrap();
+    assert_eq!(provider.find_remote_by_name("heap", 3).unwrap().rkey, 9);
+}
+
+#[test]
+fn ingest_replaces_the_catalog_and_resets_a_re_registered_name() {
+    let provider = RemoteMemorySession::new(RemoteMemoryProviderAddr::default());
+    provider
+        .ingest(
+            0,
+            exchange(
+                0,
+                vec![desc(7, "heap"), desc(8, "counters")],
+                vec![tuple(7, 1), tuple(8, 2)],
+            ),
+        )
+        .unwrap();
+    assert!(provider.find_remote_by_name("counters", 0).is_ok());
+
+    // The catalog is complete: a region gone from it is gone from
+    // the cache.
+    provider
+        .ingest(0, exchange(0, vec![desc(7, "heap")], vec![tuple(7, 1)]))
+        .unwrap();
+    assert_eq!(
+        provider.find_remote_by_name("counters", 0).unwrap_err(),
+        GetRegionError::NotFound(RegionNotFound {
+            name: "counters".into()
+        })
+    );
+
+    // Group 3 binds the region as it stands...
+    provider
+        .ingest(3, exchange(3, vec![desc(7, "heap")], vec![tuple(7, 5)]))
+        .unwrap();
+    // ...then the remote re-registers it under the same name: a
+    // fresh id (registering under a taken name replaces the
+    // region), and the entry resets with it — group 3's binding of
+    // the old registration dies, group 0 holds the fresh one.
+    provider
+        .ingest(0, exchange(0, vec![desc(9, "heap")], vec![tuple(9, 6)]))
+        .unwrap();
+    assert_eq!(
+        provider.find_remote_by_name("heap", 3).unwrap_err(),
+        GetRegionError::Unavailable {
+            name: "heap".into(),
+            group: 3
+        }
+    );
+    let region = provider.find_remote_by_name("heap", 0).unwrap();
+    assert_eq!(region.rkey, 6);
+    // One entry per name: the fresh registration replaced the old,
+    // not joined it.
+    assert_eq!(provider.regions.borrow().len(), 1);
+}
+
+#[test]
+fn ingest_rejects_crossed_and_unexpected_replies() {
+    let provider = RemoteMemorySession::new(RemoteMemoryProviderAddr::default());
+
+    // The reply's group must be the session's: a stale or crossed
+    // exchange is an error, never ingested.
+    let err = provider
+        .ingest(3, exchange(0, vec![desc(7, "heap")], vec![tuple(7, 1)]))
+        .unwrap_err();
+    assert!(err.to_string().contains("served group 0"), "{err}");
+    assert!(provider.regions.borrow().is_empty());
+
+    // So is a reply that is not the catalog and the tuples at all.
+    let err = provider
+        .ingest(0, (Message::Update, Message::Update))
+        .unwrap_err();
+    assert!(err.to_string().contains("other than the catalog"), "{err}");
+    assert!(provider.regions.borrow().is_empty());
 }
 
 #[test]
@@ -158,10 +292,19 @@ fn find_remote_by_name_resolves_and_reports() {
         })
     );
 
-    // A catalogued region, but no session for the group has run (as
-    // if no join_and_fetch had succeeded): no binding for the group.
-    let heap = metadata("heap", 7, 12288);
-    provider.metadata.borrow_mut().push(heap.clone());
+    // A catalogued region, but no binding for the group has been
+    // served (as if no join_and_fetch of the group had succeeded):
+    // no binding for the group.
+    provider.regions.borrow_mut().insert(
+        "heap".into(),
+        RegionEntry {
+            id: 7,
+            elem_size: 1,
+            elem_align: 1,
+            elem_type: "u8".into(),
+            groups: HashMap::new(),
+        },
+    );
     assert_eq!(
         provider.find_remote_by_name("heap", 0).unwrap_err(),
         GetRegionError::Unavailable {
@@ -172,18 +315,20 @@ fn find_remote_by_name_resolves_and_reports() {
 
     // With the group's binding cached — as a served session leaves
     // it — the lookup hands out the region.
-    provider.regions.borrow_mut().insert(
-        (heap.name.clone(), heap.id),
-        vec![CachedRegion {
-            remote_addr: 0x1000,
-            size: 4096,
-            rkey: 1,
-            group: 0,
-            elem_size: 1,
-            elem_align: 1,
-            elem_type: "u8".into(),
-        }],
-    );
+    provider
+        .regions
+        .borrow_mut()
+        .get_mut("heap")
+        .unwrap()
+        .groups
+        .insert(
+            0,
+            GroupTuple {
+                remote_addr: 0x1000,
+                size: 4096,
+                rkey: 1,
+            },
+        );
     let region = provider.find_remote_by_name("heap", 0).unwrap();
     assert_eq!(
         (region.remote_addr, region.rkey, region.group),
@@ -416,18 +561,15 @@ fn staging_capacity_is_configurable() {
         1
     );
 
-    // A live session's slot follows a later change: its capacity is
-    // updated and its pool dropped, to be re-created lazily at the
-    // new size.
-    tuned.sessions.borrow_mut().insert(
+    // A live group's connection slot follows a later change: its
+    // capacity is updated and its pool dropped, to be re-created
+    // lazily at the new size.
+    tuned.connections.borrow_mut().insert(
         0,
-        GroupSession {
-            channel: None,
-            connection: Rc::new(RefCell::new(GroupConnection::with_capacity(4096))),
-        },
+        Rc::new(RefCell::new(GroupConnection::with_capacity(4096))),
     );
     tuned.set_staging_capacity(8192);
-    let slot = Rc::clone(&tuned.sessions.borrow().get(&0).unwrap().connection);
+    let slot = Rc::clone(tuned.connections.borrow().get(&0).unwrap());
     let slot = slot.borrow();
     assert_eq!(slot.capacity, 8192);
     assert!(slot.staging.is_none());
@@ -442,14 +584,11 @@ fn register_buffer_needs_a_session_and_a_connection() {
     assert_ne!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(err.to_string().contains("join_and_fetch"), "{err}");
 
-    // A session without a connection (no rendezvous has run): the
-    // same story.
-    provider.sessions.borrow_mut().insert(
+    // A connection slot with no connection in it (no rendezvous has
+    // run): the same story.
+    provider.connections.borrow_mut().insert(
         0,
-        GroupSession {
-            channel: None,
-            connection: Rc::new(RefCell::new(GroupConnection::empty())),
-        },
+        Rc::new(RefCell::new(GroupConnection::empty())),
     );
     let err = provider.register_buffer(0, vec![0u8; 8]).unwrap_err();
     assert_ne!(err.kind(), io::ErrorKind::InvalidInput);

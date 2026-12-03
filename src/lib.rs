@@ -20,8 +20,8 @@ mod pod;
 mod providers;
 
 pub use clients::{
-    Catalog, GetRegionError, RegionNotFound, RegisteredBuffer, RemoteMemoryProviderAddr,
-    RemoteMemoryRegion, RemoteMemoryRegionMetadata, RemoteMemorySession,
+    GetRegionError, RegionNotFound, RegisteredBuffer, RemoteMemoryProviderAddr, RemoteMemoryRegion,
+    RemoteMemorySession,
 };
 pub use pod::RemoteSafe;
 pub use providers::{

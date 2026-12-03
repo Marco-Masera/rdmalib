@@ -1,3 +1,4 @@
+use crate::meta::Message;
 use crate::*;
 
 fn provider() -> SharedMemoryProvider {
@@ -22,6 +23,43 @@ fn register_assigns_sequential_ids() {
     // Same name, distinct ids — the id sequence is shared by the byte
     // and the typed entry points.
     assert_eq!((a.id(), b.id()), (0, 1));
+}
+
+#[test]
+fn registering_a_taken_name_replaces_the_region() {
+    let provider = provider();
+    let old = provider.register(SharedMemoryRegionMetadata::new("heap", vec![0u8; 8]), false);
+    // The fresher version of the region, under the same name.
+    let new = provider.register_typed("heap", vec![0u64; 2], false);
+
+    // The ids stay sequential and distinct...
+    assert_eq!(new.id(), old.id() + 1);
+
+    // ...and the catalog carries one region under the name: the
+    // fresh one, as a served session's exchange would list it. (No
+    // reader has been accepted into group 0, so the tuples message
+    // is empty — the catalog is the replacement's observable.)
+    let (catalog, tuples) = provider.shared.catalog_and_tuples(0).unwrap();
+    let Message::Metadata { regions } = catalog else {
+        unreachable!("the exchange's first message is the catalog");
+    };
+    let Message::Tuples { tuples, .. } = tuples else {
+        unreachable!("the exchange's second message is the tuples");
+    };
+    assert_eq!(regions.len(), 1);
+    assert_eq!(
+        (
+            regions[0].name.as_str(),
+            regions[0].id,
+            regions[0].elem_size,
+            regions[0].size
+        ),
+        ("heap", new.id(), 8, 16)
+    );
+    assert!(tuples.is_empty());
+
+    // The old registration's id is no longer served: unknown region.
+    assert!(provider.get_shared_mr(old.id(), 0).unwrap().is_none());
 }
 
 #[test]

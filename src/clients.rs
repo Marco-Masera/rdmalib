@@ -22,14 +22,14 @@
 
 use std::any::type_name;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::mem::{align_of, size_of};
 use std::rc::Rc;
 
 use crate::RemoteSafe;
-use crate::meta::{Channel, Message, PROTOCOL_VERSION, TupleDesc};
+use crate::meta::{Channel, Message, PROTOCOL_VERSION, RegionDesc, TupleDesc};
 use crate::rdma;
 
 /// Default capacity of a group connection's staging pool, in bytes:
@@ -53,6 +53,15 @@ fn clamp_staging_capacity(bytes: usize) -> usize {
 fn no_connection() -> io::Error {
     io::Error::other(
         "the group has no RDMA connection: a successful join_and_fetch is required first",
+    )
+}
+
+/// The error a lookup reports when its group has never run a
+/// session: a successful
+/// [`RemoteMemorySession::join_and_fetch`] is a prerequisite.
+fn no_session() -> io::Error {
+    io::Error::other(
+        "the group has no session: a successful join_and_fetch is required first",
     )
 }
 
@@ -95,34 +104,26 @@ impl RemoteMemoryProviderAddr {
 pub struct RemoteMemorySession {
     /// Where to reach the remote machine.
     addr: RemoteMemoryProviderAddr,
-    /// Sessions by group, established by [`Self::join_and_fetch`]: the
-    /// metadata channel, kept open for re-requests, and the group's
-    /// RDMA connection.
-    pub(crate) sessions: RefCell<HashMap<u32, GroupSession>>,
-    /// Catalog of the remote's regions, as advertised by the remote.
-    pub(crate) metadata: RefCell<Vec<RemoteMemoryRegionMetadata>>,
-    /// Active regions by (name, id); a region may expose several
-    /// groups.
-    pub(crate) regions: RefCell<HashMap<(String, u32), Vec<CachedRegion>>>,
+    /// The metadata channels by group, opened by the group's first
+    /// [`Self::join_and_fetch`] and kept open for re-requests over
+    /// them. A group with no entry is in the fresh-session state —
+    /// never joined, or its channel dropped by a failed exchange or
+    /// by [`Self::reconnect`] — so the next [`Self::join_and_fetch`]
+    /// runs the whole session again.
+    pub(crate) channels: RefCell<HashMap<u32, Channel>>,
+    /// The connection slots by group, created by the group's first
+    /// [`Self::join_and_fetch`] and shared with the region handles
+    /// handed out for the group.
+    pub(crate) connections: RefCell<HashMap<u32, Rc<RefCell<GroupConnection>>>>,
+    /// The region cache by name: the remote's regions as its
+    /// exchanges catalog them, each with the per-group bindings the
+    /// served sessions fetched. [`Self::find_remote_by_name`] reads
+    /// it; [`Self::join_and_fetch`] refills it.
+    pub(crate) regions: RefCell<HashMap<String, RegionEntry>>,
     /// The staging-pool capacity of the group connections, applied
     /// when a group's pool is (re)created; see
     /// [`Self::set_staging_capacity`].
     staging_capacity: Cell<usize>,
-}
-
-/// The reader's session with one group of the remote: the metadata
-/// channel (re-requesting the catalog and the tuples is its whole
-/// job) and the group's RDMA connection, shared with the regions
-/// handed out for the group.
-#[derive(Debug)]
-pub(crate) struct GroupSession {
-    /// The metadata channel, connected by the group's first
-    /// [`RemoteMemorySession::join_and_fetch`]; dropped when an exchange
-    /// fails, so the next join_and_fetch opens a fresh session.
-    pub(crate) channel: Option<Channel>,
-    /// The group's RDMA connection, established by the session's
-    /// rendezvous; the group's regions read through it.
-    pub(crate) connection: Rc<RefCell<GroupConnection>>,
 }
 
 /// One group connection's staging pool: a buffer registered in the
@@ -302,76 +303,51 @@ impl GroupConnection {
     }
 }
 
-/// A region's (remote_addr, size, rkey) tuple for one group, as cached
-/// from the metadata exchange, with the element layout the region is
-/// shared as.
-#[derive(Debug, Clone)]
-pub(crate) struct CachedRegion {
-    pub(crate) remote_addr: u64,
-    pub(crate) size: usize,
-    pub(crate) rkey: u32,
-    pub(crate) group: u32,
+/// The session's cache entry for one region: the identity and
+/// element layout the remote catalogs it under one name with, plus
+/// the per-group bindings the served sessions fetched — one
+/// [`GroupTuple`] per group the region is bound for.
+#[derive(Debug)]
+pub(crate) struct RegionEntry {
+    /// Identifier of the region on the remote machine. A fresh id
+    /// under a known name is a re-registration (the remote replaces
+    /// a region registered under a taken name): the entry resets,
+    /// dropping the bindings of the old registration.
+    pub(crate) id: u32,
     /// `size_of` of the element type the region is shared as.
     pub(crate) elem_size: u32,
     /// `align_of` of the element type the region is shared as.
     pub(crate) elem_align: u32,
     /// `std::any::type_name` of the element type, for diagnostics.
     pub(crate) elem_type: String,
+    /// The region's bindings by group.
+    pub(crate) groups: HashMap<u32, GroupTuple>,
 }
 
-/// Metadata describing a memory region exported by a remote machine.
-///
-/// Carried in the [`Catalog`] of
-/// [`RemoteMemorySession::get_remote_mr_metadata`]; pass it
-/// back to [`RemoteMemorySession::get_remote_mr`] to obtain the active
-/// region. The element layout is what the sharing side registered the
-/// region as: a typed read whose `T` does not match it fails instead
-/// of reading garbage.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RemoteMemoryRegionMetadata {
-    /// Human-readable name of the region.
-    pub name: String,
-    /// Identifier of the region on the remote machine.
-    pub id: u32,
-    /// Size of the region, in bytes.
-    pub size: usize,
-    /// `size_of` of the element type the region is shared as.
-    pub elem_size: u32,
-    /// `align_of` of the element type the region is shared as.
-    pub elem_align: u32,
-    /// `std::any::type_name` of the element type, for diagnostics.
-    pub elem_type: String,
+impl RegionEntry {
+    /// The cache entry of a region as the exchange catalogued it:
+    /// identity and element layout, no bindings yet.
+    fn from_desc(region: &RegionDesc) -> Self {
+        Self {
+            id: region.id,
+            elem_size: region.elem_size,
+            elem_align: region.elem_align,
+            elem_type: region.elem_type.clone(),
+            groups: HashMap::new(),
+        }
+    }
 }
 
-/// The catalog of the memory regions a remote machine has shared, as
-/// of this provider's last [`RemoteMemorySession::join_and_fetch`].
-///
-/// A snapshot owned by the caller: the regions it lists are
-/// [`RemoteMemoryRegionMetadata`] to pass to
-/// [`RemoteMemorySession::get_remote_mr`].
+/// A region's (remote_addr, size, rkey) tuple for one group, as
+/// fetched by the group's session.
 #[derive(Debug, Clone)]
-pub struct Catalog {
-    regions: Vec<RemoteMemoryRegionMetadata>,
+pub(crate) struct GroupTuple {
+    pub(crate) remote_addr: u64,
+    pub(crate) size: usize,
+    pub(crate) rkey: u32,
 }
 
-impl Catalog {
-    /// The region catalogued under `name`, or a [`RegionNotFound`].
-    pub fn find_by_name(&self, name: &str) -> Result<&RemoteMemoryRegionMetadata, RegionNotFound> {
-        self.regions
-            .iter()
-            .find(|entry| entry.name == name)
-            .ok_or_else(|| RegionNotFound {
-                name: name.to_owned(),
-            })
-    }
-
-    /// The regions the catalog carries.
-    pub fn get_vec(&self) -> &Vec<RemoteMemoryRegionMetadata> {
-        &self.regions
-    }
-}
-
-/// No region of a given name in the remote [`Catalog`]: the region
+/// No region of a given name in the remote's catalog: the region
 /// was never registered, or is no longer shared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionNotFound {
@@ -415,7 +391,7 @@ impl fmt::Display for GetRegionError {
 impl std::error::Error for GetRegionError {}
 
 /// An active memory region on the remote machine, as returned by
-/// [`RemoteMemorySession::get_remote_mr`].
+/// [`RemoteMemorySession::find_remote_by_name`].
 ///
 /// Reads and writes go through the RDMA connection of the region's
 /// group — established by that group's
@@ -850,8 +826,8 @@ impl RemoteMemorySession {
     pub fn new(addr: RemoteMemoryProviderAddr) -> Self {
         Self {
             addr,
-            sessions: RefCell::new(HashMap::new()),
-            metadata: RefCell::new(Vec::new()),
+            channels: RefCell::new(HashMap::new()),
+            connections: RefCell::new(HashMap::new()),
             regions: RefCell::new(HashMap::new()),
             staging_capacity: Cell::new(DEFAULT_STAGING_CAPACITY),
         }
@@ -885,11 +861,18 @@ impl RemoteMemorySession {
     pub fn set_staging_capacity(&self, bytes: usize) {
         let capacity = clamp_staging_capacity(bytes);
         self.staging_capacity.set(capacity);
-        for session in self.sessions.borrow().values() {
-            let mut slot = session.connection.borrow_mut();
+        for connection in self.connections.borrow().values() {
+            let mut slot = connection.borrow_mut();
             slot.capacity = capacity;
             slot.staging = None;
         }
+    }
+
+    /// The group's connection slot, shared with the region handles
+    /// handed out for the group: absent until the group's first
+    /// [`Self::join_and_fetch`] creates it.
+    fn connection_slot(&self, group: u32) -> Option<Rc<RefCell<GroupConnection>>> {
+        self.connections.borrow().get(&group).cloned()
     }
 
     /// The inline budget the device granted the group's RDMA
@@ -902,16 +885,7 @@ impl RemoteMemorySession {
     /// rendezvous, so a group that has not joined yet has none to
     /// report.
     pub fn inline_cap(&self, group: u32) -> io::Result<usize> {
-        let connection = self
-            .sessions
-            .borrow()
-            .get(&group)
-            .map(|session| Rc::clone(&session.connection))
-            .ok_or_else(|| {
-                io::Error::other(
-                    "the group has no session: a successful join_and_fetch is required first",
-                )
-            })?;
+        let connection = self.connection_slot(group).ok_or_else(no_session)?;
         let slot = connection.borrow();
         let conn = slot.get()?;
         Ok(conn.inline_cap())
@@ -947,16 +921,7 @@ impl RemoteMemorySession {
         if buffer.is_empty() {
             return Err(invalid("cannot register an empty buffer"));
         }
-        let connection = self
-            .sessions
-            .borrow()
-            .get(&group)
-            .map(|session| Rc::clone(&session.connection))
-            .ok_or_else(|| {
-                io::Error::other(
-                    "the group has no session: a successful join_and_fetch is required first",
-                )
-            })?;
+        let connection = self.connection_slot(group).ok_or_else(no_session)?;
         let slot = connection.borrow_mut();
         let conn = slot.get()?;
         let len = buffer.len() * size_of::<T>();
@@ -972,39 +937,48 @@ impl RemoteMemorySession {
         })
     }
 
-    /// The [`Catalog`] of the remote memory regions known to this
-    /// provider.
-    pub fn get_remote_mr_metadata(&self) -> Catalog {
-        Catalog {
-            regions: self.metadata.borrow().clone(),
-        }
-    }
-
     /// The region catalogued under `name`, with its binding for
     /// `group` — the region the provider serves to that group.
     ///
     /// Joins nothing: the group's session — a successful
     /// [`Self::join_and_fetch`] — must have run first, or the lookup
     /// fails ([`GetRegionError::Unavailable`]); a name the remote
-    /// never registered fails as [`GetRegionError::NotFound`]. The
-    /// first catalog entry of that name wins, as in
-    /// [`Catalog::find_by_name`]. For lookups by id, over a snapshot
-    /// of the whole catalog, see [`Self::get_remote_mr_metadata`] and
-    /// [`Self::get_remote_mr`].
+    /// never registered fails as [`GetRegionError::NotFound`]. Names
+    /// are unique on the remote — registering under a taken name
+    /// replaces the region — and the cache is as fresh as the last
+    /// join_and_fetch of the group.
     pub fn find_remote_by_name(
         &self,
         name: &str,
         group: u32,
     ) -> Result<RemoteMemoryRegion, GetRegionError> {
-        let catalog = self.get_remote_mr_metadata();
-        let metadata = catalog
-            .find_by_name(name)
-            .map_err(GetRegionError::NotFound)?;
-        self.get_remote_mr(metadata, Some(group))
-            .ok_or(GetRegionError::Unavailable {
+        let regions = self.regions.borrow();
+        let entry = regions
+            .get(name)
+            .ok_or_else(|| GetRegionError::NotFound(RegionNotFound { name: name.to_owned() }))?;
+        let tuple = entry
+            .groups
+            .get(&group)
+            .ok_or_else(|| GetRegionError::Unavailable {
                 name: name.to_owned(),
                 group,
-            })
+            })?;
+        // The group's connection slot: the session's when one exists,
+        // a fresh empty one otherwise (reads through it fail: a
+        // join_and_fetch of the group is needed first).
+        let connection = self
+            .connection_slot(group)
+            .unwrap_or_else(|| Rc::new(RefCell::new(GroupConnection::empty())));
+        Ok(RemoteMemoryRegion {
+            connection,
+            remote_addr: tuple.remote_addr,
+            size: tuple.size,
+            rkey: tuple.rkey,
+            group,
+            elem_size: entry.elem_size,
+            elem_align: entry.elem_align,
+            elem_type: entry.elem_type.clone(),
+        })
     }
 
     /// Join `group` and fetch the region metadata from the remote
@@ -1014,9 +988,9 @@ impl RemoteMemorySession {
     /// a fresh session greets the remote, joins the group, and
     /// connects over RDMA — the remote accepts that connection into
     /// the group's protection domain — then receives the region
-    /// catalog and the group's tuples, which fill
-    /// [`Self::get_remote_mr_metadata`] and the regions
-    /// [`Self::get_remote_mr`] hands out. A repeated call re-requests
+    /// catalog and the group's tuples, which fill the region cache
+    /// [`Self::find_remote_by_name`] hands out regions from. A
+    /// repeated call re-requests
     /// both over the open channel, picking up regions the remote
     /// registered since; if that exchange fails, the channel is
     /// dropped and the next call runs a fresh session. (The rkeys a
@@ -1031,73 +1005,79 @@ impl RemoteMemorySession {
     /// group whose connection has failed, which a healthy channel
     /// would otherwise never replace.
     pub fn join_and_fetch(&self, group: u32) -> io::Result<()> {
-        let mut sessions = self.sessions.borrow_mut();
-        let session = sessions.entry(group).or_insert_with(|| GroupSession {
-            channel: None,
-            connection: Rc::new(RefCell::new(GroupConnection::with_capacity(
-                self.staging_capacity.get(),
-            ))),
-        });
+        // The group's connection slot, created on its first
+        // join_and_fetch and shared with the group's region handles.
+        let connection = Rc::clone(
+            self.connections
+                .borrow_mut()
+                .entry(group)
+                .or_insert_with(|| {
+                    Rc::new(RefCell::new(GroupConnection::with_capacity(
+                        self.staging_capacity.get(),
+                    )))
+                }),
+        );
 
-        if let Some(channel) = session.channel.as_mut() {
-            match refresh(channel) {
-                Ok(exchange) => self.ingest(group, exchange),
-                Err(e) => {
-                    // The channel is dead — the remote went away or
-                    // the exchange broke — so the next join_and_fetch
-                    // opens a fresh session.
-                    session.channel = None;
-                    Err(e)
-                }
-            }
-        } else {
-            let mut channel = Channel::connect((self.addr.address.as_str(), self.addr.tcp_port))?;
-            channel.send(&Message::Hello {
-                version: PROTOCOL_VERSION,
-            })?;
-            match channel.receive()? {
-                Message::Welcome { version } if version == PROTOCOL_VERSION => {}
-                Message::Welcome { version } => {
-                    return Err(io::Error::other(format!(
-                        "the remote speaks protocol version {version}, not {PROTOCOL_VERSION}"
-                    )));
-                }
-                other => {
-                    return Err(io::Error::other(format!(
-                        "expected a greeting reply, got {other:?}"
-                    )));
-                }
-            }
-            channel.send(&Message::WantGroup { group })?;
-
-            // The rendezvous: the remote, having read the group join,
-            // is accepting into the group's protection domain — this
-            // connection, which the group's regions read through. The
-            // group announced in the connect's private data is what
-            // the remote matches its accept against.
-            let connection = rdma::Connection::connect_group(
-                (self.addr.address.as_str(), self.addr.rdma_port),
-                group,
-            )?;
-            {
-                let mut slot = session.connection.borrow_mut();
-                // The new connection has a protection domain of its
-                // own: drop the staging pool — its registration
-                // belongs to the old domain — while the old
-                // connection is still alive to own that domain, then
-                // swap in the new connection and bump the generation,
-                // which is what makes registered buffers re-register
-                // on their next use.
-                slot.staging = None;
-                slot.connection = Some(connection);
-                slot.capacity = self.staging_capacity.get();
-                slot.generation = slot.generation.wrapping_add(1);
-            }
-
-            let exchange = receive_exchange(&mut channel)?;
-            session.channel = Some(channel);
-            self.ingest(group, exchange)
+        // Re-request over the group's open channel, if it has one.
+        // The channel is taken out for the exchange and put back only
+        // on success: a failed exchange — the remote went away or the
+        // exchange broke — leaves the group with no channel, which is
+        // what makes the next join_and_fetch open a fresh session.
+        let channel = self.channels.borrow_mut().remove(&group);
+        if let Some(mut channel) = channel {
+            let exchange = refresh(&mut channel)?;
+            self.channels.borrow_mut().insert(group, channel);
+            return self.ingest(group, exchange);
         }
+
+        let mut channel = Channel::connect((self.addr.address.as_str(), self.addr.tcp_port))?;
+        channel.send(&Message::Hello {
+            version: PROTOCOL_VERSION,
+        })?;
+        match channel.receive()? {
+            Message::Welcome { version } if version == PROTOCOL_VERSION => {}
+            Message::Welcome { version } => {
+                return Err(io::Error::other(format!(
+                    "the remote speaks protocol version {version}, not {PROTOCOL_VERSION}"
+                )));
+            }
+            other => {
+                return Err(io::Error::other(format!(
+                    "expected a greeting reply, got {other:?}"
+                )));
+            }
+        }
+        channel.send(&Message::WantGroup { group })?;
+
+        // The rendezvous: the remote, having read the group join,
+        // is accepting into the group's protection domain — this
+        // connection, which the group's regions read through. The
+        // group announced in the connect's private data is what
+        // the remote matches its accept against.
+        let conn = rdma::Connection::connect_group(
+            (self.addr.address.as_str(), self.addr.rdma_port),
+            group,
+        )?;
+        {
+            let mut slot = connection.borrow_mut();
+            // The new connection has a protection domain of its
+            // own: drop the staging pool — its registration
+            // belongs to the old domain — while the old
+            // connection is still alive to own that domain, then
+            // swap in the new connection and bump the generation,
+            // which is what makes registered buffers re-register
+            // on their next use.
+            slot.staging = None;
+            slot.connection = Some(conn);
+            slot.capacity = self.staging_capacity.get();
+            slot.generation = slot.generation.wrapping_add(1);
+        }
+
+        // The exchange completes the session: the channel enters the
+        // map — kept open for re-requests — once it has served one.
+        let exchange = receive_exchange(&mut channel)?;
+        self.channels.borrow_mut().insert(group, channel);
+        self.ingest(group, exchange)
     }
 
     /// Forget `group`'s open channel and run a fresh session to
@@ -1125,51 +1105,17 @@ impl RemoteMemorySession {
     /// failed attempt leaves the channel dropped, so the retry is
     /// this call again.
     pub fn reconnect(&self, group: u32) -> io::Result<()> {
-        if let Some(session) = self.sessions.borrow_mut().get_mut(&group) {
-            session.channel = None;
-        }
+        // Forget the group's open channel: no entry means the fresh
+        // session join_and_fetch then runs.
+        self.channels.borrow_mut().remove(&group);
         self.join_and_fetch(group)
     }
 
-    /// Look up a remote memory region by its metadata.
+    /// Fill the cache from the exchange of `group`'s session.
     ///
-    /// `group` selects a specific group; `None` picks any available region
-    /// (the first known one). The returned region reports the group id
-    /// that was used, and reads go through that group's RDMA
-    /// connection.
-    pub fn get_remote_mr(
-        &self,
-        metadata: &RemoteMemoryRegionMetadata,
-        group: Option<u32>,
-    ) -> Option<RemoteMemoryRegion> {
-        let regions = self.regions.borrow();
-        let cached = regions
-            .get(&(metadata.name.clone(), metadata.id))?
-            .iter()
-            .find(|region| group.is_none_or(|g| region.group == g))?;
-        // The group's connection slot: the session's when one exists,
-        // a fresh empty one otherwise (reads through it fail: a
-        // join_and_fetch of the group is needed first).
-        let connection = self
-            .sessions
-            .borrow()
-            .get(&cached.group)
-            .map(|session| Rc::clone(&session.connection))
-            .unwrap_or_else(|| Rc::new(RefCell::new(GroupConnection::empty())));
-        Some(RemoteMemoryRegion {
-            connection,
-            remote_addr: cached.remote_addr,
-            size: cached.size,
-            rkey: cached.rkey,
-            group: cached.group,
-            elem_size: cached.elem_size,
-            elem_align: cached.elem_align,
-            elem_type: cached.elem_type.clone(),
-        })
-    }
-
-    /// Fill the caches from the exchange of `group`'s session.
-    fn ingest(&self, group: u32, exchange: (Message, Message)) -> io::Result<()> {
+    /// `pub(crate)` for the inner tests: the replacement and rotation
+    /// rules live here, and they are testable without hardware.
+    pub(crate) fn ingest(&self, group: u32, exchange: (Message, Message)) -> io::Result<()> {
         let (
             Message::Metadata { regions },
             Message::Tuples {
@@ -1188,46 +1134,42 @@ impl RemoteMemorySession {
             )));
         }
 
-        // The catalog is complete: it replaces the cached metadata.
-        *self.metadata.borrow_mut() = regions
-            .iter()
-            .map(|region| RemoteMemoryRegionMetadata {
-                name: region.name.clone(),
-                id: region.id,
-                size: region.size as usize,
-                elem_size: region.elem_size,
-                elem_align: region.elem_align,
-                elem_type: region.elem_type.clone(),
-            })
-            .collect();
-
         let tuples_by_id: HashMap<u32, TupleDesc> = tuples
             .iter()
             .copied()
             .map(|tuple| (tuple.region_id, tuple))
             .collect();
         let mut active = self.regions.borrow_mut();
+        // The catalog is complete: names gone from it are gone from
+        // the cache.
+        let live: HashSet<&str> = regions.iter().map(|region| region.name.as_str()).collect();
+        active.retain(|name, _| live.contains(name.as_str()));
         for region in &regions {
-            let entry = active.entry((region.name.clone(), region.id)).or_default();
-            entry.retain(|cached| cached.group != group);
+            // A fresh id under a known name is a re-registration
+            // (the remote replaces a region registered under a taken
+            // name): the old registration's bindings are dead, so
+            // the entry resets with it.
+            let entry = active
+                .entry(region.name.clone())
+                .or_insert_with(|| RegionEntry::from_desc(region));
+            if entry.id != region.id {
+                *entry = RegionEntry::from_desc(region);
+            }
+            // The group's binding is the exchange's fresh tuple — a
+            // re-request's rotated rkey travels this path — or
+            // nothing, if the exchange served none.
+            entry.groups.remove(&group);
             if let Some(tuple) = tuples_by_id.get(&region.id) {
-                entry.push(CachedRegion {
-                    remote_addr: tuple.remote_addr,
-                    size: tuple.size as usize,
-                    rkey: tuple.rkey,
+                entry.groups.insert(
                     group,
-                    elem_size: region.elem_size,
-                    elem_align: region.elem_align,
-                    elem_type: region.elem_type.clone(),
-                });
+                    GroupTuple {
+                        remote_addr: tuple.remote_addr,
+                        size: tuple.size as usize,
+                        rkey: tuple.rkey,
+                    },
+                );
             }
         }
-        // Regions gone from the catalog are gone from the cache.
-        let live: Vec<(String, u32)> = regions
-            .iter()
-            .map(|region| (region.name.clone(), region.id))
-            .collect();
-        active.retain(|key, _| live.contains(key));
         Ok(())
     }
 }

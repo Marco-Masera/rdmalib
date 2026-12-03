@@ -69,10 +69,7 @@ fn test_public_api() {
         // Node0 is serving now.
         synch.synch().unwrap();
         reader.join_and_fetch(0).unwrap(); // session: greet, join group 0, RDMA rendezvous, tuples
-        let catalog = reader.get_remote_mr_metadata();
-        let region = reader
-            .get_remote_mr(&catalog.get_vec()[0], Some(0))
-            .unwrap();
+        let region = reader.find_remote_by_name("raw", 0).unwrap();
         // The whole region...
         let whole = region.read(0, expected.len()).unwrap();
         assert_eq!(whole, expected);

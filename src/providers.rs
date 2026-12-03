@@ -115,7 +115,7 @@ pub struct SharedMemoryProvider {
     addr: SharedMemoryProviderAddr,
     /// The state shared with the service thread: everything the
     /// metadata channel serves, and everything it needs to serve it.
-    shared: Shared,
+    pub(crate) shared: Shared,
     /// The registered regions' buffers by id, shared with the handles
     /// and confined to the application thread (`Rc`): the service
     /// works from the address and size captured in the catalog and
@@ -205,8 +205,12 @@ struct GroupEntry {
 /// path nests locks: the catalog is consulted first and released,
 /// then everything group-scoped — tuple creation, window operations —
 /// happens under the groups lock alone.
+///
+/// `pub(crate)` (with the provider's `shared` field and
+/// [`Shared::catalog_and_tuples`]) so the inner tests can observe
+/// what an exchange serves without hardware.
 #[derive(Debug, Clone)]
-struct Shared {
+pub(crate) struct Shared {
     /// The region catalog by id.
     catalog: Arc<Mutex<HashMap<u32, RegionInfo>>>,
     /// Reader groups by group id.
@@ -360,6 +364,14 @@ impl SharedMemoryProvider {
     /// for [`Self::register`], from the byte address and size captured
     /// here, so the buffer is never touched by tuple creation.
     ///
+    /// A name identifies at most one live region: registering under
+    /// a name the catalog already carries registers a fresher
+    /// version of it — the new region replaces the old, which stops
+    /// being served (its id becomes unknown to tuple lookups and the
+    /// next exchange no longer lists it). The old registration's
+    /// bindings and buffer stay alive for the provider's lifetime,
+    /// as every registered region's do: there is no unregister.
+    ///
     /// With `revocable`, the region's grant to each group is a
     /// **memory window** instead of a plain registration: the tuple a
     /// session serves for it carries its group's window rkey —
@@ -388,6 +400,7 @@ impl SharedMemoryProvider {
             size_of::<T>() > 0,
             "cannot share a Vec of zero-sized elements"
         );
+        let name = name.into();
         let id = self.next_id.get();
         self.next_id.set(id + 1);
 
@@ -401,18 +414,28 @@ impl SharedMemoryProvider {
             _view: PhantomData,
         };
         self.owners.borrow_mut().insert(id, Rc::clone(&owner));
-        self.shared.catalog.lock().unwrap().insert(
-            id,
-            RegionInfo {
-                name: name.into(),
-                remote_addr,
-                size,
-                elem_size: size_of::<T>() as u32,
-                elem_align: align_of::<T>() as u32,
-                elem_type: type_name::<T>().to_owned(),
-                windowed: revocable,
-            },
-        );
+        {
+            // The name is the region's identity in the catalog:
+            // registering under a taken name replaces the old
+            // entry, so at most one region is live per name. The
+            // old id stops being served — `tuple_of` finds nothing
+            // under it — and its bindings and buffer stay alive for
+            // the provider's lifetime (there is no unregister).
+            let mut catalog = self.shared.catalog.lock().unwrap();
+            catalog.retain(|_, info| info.name != name);
+            catalog.insert(
+                id,
+                RegionInfo {
+                    name,
+                    remote_addr,
+                    size,
+                    elem_size: size_of::<T>() as u32,
+                    elem_align: align_of::<T>() as u32,
+                    elem_type: type_name::<T>().to_owned(),
+                    windowed: revocable,
+                },
+            );
+        }
         handle
     }
 
@@ -721,7 +744,7 @@ impl Shared {
     /// reader ([`Message::ServeError`]) rather than omit the region,
     /// which would surface later as a causeless "no tuple" after a
     /// session that looked successful.
-    fn catalog_and_tuples(&self, group: u32) -> io::Result<(Message, Message)> {
+    pub(crate) fn catalog_and_tuples(&self, group: u32) -> io::Result<(Message, Message)> {
         // A snapshot: the lock is released before tuple creation,
         // which takes the same lock itself.
         let catalog: Vec<(u32, RegionInfo)> = {

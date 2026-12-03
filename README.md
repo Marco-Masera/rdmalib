@@ -6,9 +6,11 @@ It provides abstraction to RDMA primitives for Rust applications, specifically f
 # Structure
 
 Targeting DM settings, the library is asimmetrical, separating who offers its local memory remotely (the **Provider**), and who accesses it (the **Client**):
+
 **Provider**:
 * `SharedMemoryProvider` -> A construct that allows processes to share parts of their local memory.
 * `SharedMemoryRegionHandle` -> A handle to control a specific shared region.
+* 
 **Clients**:
 * `RemoteMemorySession` -> A connection to a remote SharedMemoryProvider.
 * `RemoteMemoryRegion` -> A construct that allows to access a specific remote region.
@@ -123,16 +125,12 @@ When a region is registered as revocable, the provider can then set permissions 
 // A region registered as revocable
 let handle = shared_memory_provider.register_typed("MyBuffer", buffer, true);
 ...
-// Revoke group 5's access: returns only after the window's
-// zero-length bind *completed* at the device — from that point no
-// access under the previous binding is served, a request already
-// in flight included; everything written afterwards is invisible
-// through group 5's rkey.
+// Revoke group 5's access
 owner.revoke_region(handle.id(), 5)?;
 ...
 // Re-grant: the window binds over the full range again, under a
-// fresh rkey (the old one never revives) the group picks up by
-// re-requesting its tuples (reader.join_and_fetch).
+// fresh rkey (the old one never revives). The group must pick up by
+// re-requesting its tuple.
 owner.grant_region(handle.id(), 5)?;
 ```
 

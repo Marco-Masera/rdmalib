@@ -22,23 +22,20 @@ fn reader_reads_what_the_owner_shares() {
     let reader =
         RemoteMemorySession::new(RemoteMemoryProviderAddr::new("localhost", RDMA_PORT, TCP_PORT));
     reader.join_and_fetch(0).unwrap();
-    let catalog = reader.get_remote_mr_metadata();
-    let regions = catalog.get_vec();
-    assert_eq!(regions.len(), 1);
-    assert_eq!(
-        (regions[0].name.as_str(), regions[0].id),
-        ("readings", handle.id())
-    );
-    assert_eq!(
-        (
-            regions[0].elem_size,
-            regions[0].elem_align,
-            regions[0].elem_type.as_str()
-        ),
-        (8, 8, "u64")
-    );
-
-    let region = reader.get_remote_mr(&regions[0], Some(0)).unwrap();
+    // The catalog came through: one region, catalogued under the
+    // registered name, of the handle's id and the u64 element
+    // layout it was registered as.
+    {
+        let regions = reader.regions.borrow();
+        assert_eq!(regions.len(), 1);
+        let entry = regions.get("readings").unwrap();
+        assert_eq!(entry.id, handle.id());
+        assert_eq!(
+            (entry.elem_size, entry.elem_align, entry.elem_type.as_str()),
+            (8, 8, "u64")
+        );
+    }
+    let region = reader.find_remote_by_name("readings", 0).unwrap();
     assert_eq!(region.read_typed::<u64>(0, 3).unwrap(), vec![42, 43, 44]);
     // The byte view of the same region: the first element's bytes.
     assert_eq!(region.read(0, 8).unwrap(), 42u64.to_ne_bytes());
@@ -53,14 +50,14 @@ fn reader_reads_what_the_owner_shares() {
     // the next join_and_fetch, over the open channel.
     let late = owner.register_typed("counters", vec![7u32, 8], false);
     reader.join_and_fetch(0).unwrap();
-    let catalog = reader.get_remote_mr_metadata();
-    let regions = catalog.get_vec();
-    assert_eq!(regions.len(), 2);
-    let late_meta = regions
-        .iter()
-        .find(|metadata| metadata.id == late.id())
-        .unwrap();
-    let late_region = reader.get_remote_mr(late_meta, Some(0)).unwrap();
+    // The re-request over the open channel picked it up: two
+    // catalogued now, the late one under its own name and id.
+    {
+        let regions = reader.regions.borrow();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions.get("counters").unwrap().id, late.id());
+    }
+    let late_region = reader.find_remote_by_name("counters", 0).unwrap();
     assert_eq!(late_region.read_typed::<u32>(0, 2).unwrap(), vec![7, 8]);
 
     // The owner keeps writing; the reader sees it.
@@ -87,10 +84,7 @@ fn reader_writes_what_the_owner_shares() {
     let reader =
         RemoteMemorySession::new(RemoteMemoryProviderAddr::new("localhost", RDMA_PORT, TCP_PORT));
     reader.join_and_fetch(0).unwrap();
-    let catalog = reader.get_remote_mr_metadata();
-    let region = reader
-        .get_remote_mr(&catalog.get_vec()[0], Some(0))
-        .unwrap();
+    let region = reader.find_remote_by_name("commands", 0).unwrap();
 
     region.write_typed::<u64>(1, &[7, 8]).unwrap();
     // The owner sees the written elements...
@@ -282,10 +276,7 @@ fn registered_buffers_survive_a_reconnect() {
     let reader =
         RemoteMemorySession::new(RemoteMemoryProviderAddr::new("localhost", RDMA_PORT, TCP_PORT));
     reader.join_and_fetch(0).unwrap();
-    let catalog = reader.get_remote_mr_metadata();
-    let region = reader
-        .get_remote_mr(&catalog.get_vec()[0], Some(0))
-        .unwrap();
+    let region = reader.find_remote_by_name("values", 0).unwrap();
     let mut buffer = reader.register_buffer_typed(0, vec![0u64; 3]).unwrap();
     region.read_into_registered(0, 3, &mut buffer).unwrap();
     assert_eq!(buffer.as_slice(), &[7, 8, 9]);
@@ -304,10 +295,7 @@ fn registered_buffers_survive_a_reconnect() {
 
     // The buffer, registered in the old connection's domain,
     // re-registers on use — and works through the new one.
-    let catalog = reader.get_remote_mr_metadata();
-    let region = reader
-        .get_remote_mr(&catalog.get_vec()[0], Some(0))
-        .unwrap();
+    let region = reader.find_remote_by_name("values", 0).unwrap();
     region.read_into_registered(0, 3, &mut buffer).unwrap();
     assert_eq!(buffer.as_slice(), &[70, 80, 90]);
     region.write_from_registered(0, 3, &buffer).unwrap();
