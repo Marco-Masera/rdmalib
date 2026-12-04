@@ -187,6 +187,8 @@ vanishing from its catalog.
 A revocation kills the queue pair. A client that gets its permissions back must re-establish it with `reader.reconnect(group)`.
 Every other operation in flight on that connection at the time — on any region of the group — then fails as a flush (`rdmalib::is_flushed`), and is retried after the reconnect. Handles submitted before a reconnect fail with `ConnectionReset`.
 
+`revoke_region` and `grant_region` never wait for a dead reader. A window operation is posted through one of the group's connections. If the group has **no live connection** (every queue pair of it failed, e.g. its reader crashed), nothing can access the region through the group anyway: the operation is then *owed* to the group and the call returns `Ok`. The group's next connection — a reconnect, or a restarted reader — applies what is owed during its handshake, before its tuples are served, so before a correct client (which issues no access until `join_and_fetch` / `reconnect` returned) can access anything. The latest operation requested per (region, group) is the one owed. Clients are assumed to fail by crashing, not to misbehave.
+
 ```rust
 // A client registers in group 5
 dm.join_and_fetch(5)?;

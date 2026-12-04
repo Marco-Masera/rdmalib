@@ -197,6 +197,12 @@ struct GroupEntry {
     /// group's tuple requests, kept alive until the provider is
     /// dropped.
     bindings: HashMap<u32, GroupBinding>,
+    /// Window operations owed to the group, by region id: requested
+    /// while the group had no live connection to post them through.
+    /// The latest request per region wins. The group's next
+    /// connection applies them, in the handshake, before its tuples
+    /// are served (see [`Shared::window_operation`]).
+    owed: HashMap<u32, WindowOperation>,
 }
 
 /// The provider state shared with the service and session threads:
@@ -478,12 +484,19 @@ impl SharedMemoryProvider {
     /// it can ask for a re-grant), and [`Self::grant_region`]
     /// re-enables access under a fresh rkey. A group that never got
     /// a tuple has nothing to revoke — trivially revoked. A region
-    /// registered non-revocable cannot be revoked this way,
-    /// and revoking through a *failed queue pair* cannot take
-    /// effect: the window's bind work request is flushed with the
-    /// queue pair, reported as an error, and the previous binding
-    /// stands — retry through a live connection of the group (its
-    /// next session provides one).
+    /// registered non-revocable cannot be revoked this way (an
+    /// error).
+    ///
+    /// A group with **no live connection** — every queue pair of it
+    /// failed, e.g. its reader crashed — cannot have the bind posted,
+    /// yet nothing can access the region through it either: the
+    /// revocation is then *owed* to the group and reported complete.
+    /// The group's next connection (a reconnect, or a restarted
+    /// reader) applies it in its handshake, before the session's
+    /// tuples are served — so before a correct reader, which issues
+    /// no access until its session completed, accesses anything. A
+    /// dead reader is never waited for. The latest window operation
+    /// requested for (region, group) is the one owed.
     pub fn revoke_region(&self, id: u32, group: u32) -> io::Result<()> {
         self.shared
             .window_operation(id, group, WindowOperation::Revoke)
@@ -496,10 +509,10 @@ impl SharedMemoryProvider {
     /// picks the new rkey up by re-requesting its tuples (its
     /// session's `Update`). A group whose tuple has not materialized
     /// yet is granted lazily by its next tuple request, so this is
-    /// trivially `Ok` for it. As with revoking, the bind needs a
-    /// live connection of the group to post through — a failed one
-    /// flushes the bind and leaves the previous binding standing,
-    /// reported as an error to retry.
+    /// trivially `Ok` for it. As with revoking, a group with no live
+    /// connection is *owed* the grant, reported complete: its next
+    /// connection applies it in the handshake, before the tuples it
+    /// serves — which then carry the fresh rkey.
     pub fn grant_region(&self, id: u32, group: u32) -> io::Result<()> {
         self.shared
             .window_operation(id, group, WindowOperation::Grant)
@@ -655,15 +668,16 @@ impl Shared {
         let Some(entry) = groups.get_mut(&group) else {
             return Ok(());
         };
-        let Some(binding) = entry.bindings.remove(&id) else {
-            return Ok(());
-        };
-        let result = match op {
-            WindowOperation::Revoke => binding.bind(entry, false),
-            WindowOperation::Grant => binding.bind(entry, true),
-        };
-        entry.bindings.insert(id, binding);
-        result
+        match entry.apply(id, op) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                // No live connection: no access through the group is
+                // possible until its next one, which applies this
+                // first (`GroupEntry::apply_owed`, in the handshake).
+                entry.owed.insert(id, op);
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
 
@@ -691,6 +705,42 @@ impl GroupBinding {
 }
 
 impl GroupEntry {
+    /// Run window operation `op` on the group's binding of region
+    /// `id`, through one of its connections. A region the group has
+    /// no binding of yet has nothing to operate on — trivially done,
+    /// as before: its lazy binding (on the next tuple request) is
+    /// built granted. A success settles what was owed for the region.
+    /// `NotConnected` if the group has no live connection.
+    fn apply(&mut self, id: u32, op: WindowOperation) -> io::Result<()> {
+        let Some(binding) = self.bindings.remove(&id) else {
+            self.owed.remove(&id);
+            return Ok(());
+        };
+        let result = match op {
+            WindowOperation::Revoke => binding.bind(self, false),
+            WindowOperation::Grant => binding.bind(self, true),
+        };
+        self.bindings.insert(id, binding);
+        if result.is_ok() {
+            self.owed.remove(&id);
+        }
+        result
+    }
+
+    /// Apply every window operation owed to the group, through its
+    /// connections — called by the handshake right after the new
+    /// connection joined, under the same lock hold, so the tuples
+    /// served next reflect them. An operation that fails stays owed,
+    /// and the error is returned: the session must not be served.
+    fn apply_owed(&mut self) -> io::Result<()> {
+        let owed: Vec<(u32, WindowOperation)> =
+            self.owed.iter().map(|(&id, &op)| (id, op)).collect();
+        for (id, op) in owed {
+            self.apply(id, op)?;
+        }
+        Ok(())
+    }
+
     /// Post one window operation through one of the group's
     /// connections, newest first, and return the first success.
     ///
@@ -730,9 +780,19 @@ impl GroupEntry {
                 }
             }
         }
-        Err(failure.unwrap_or_else(|| {
-            io::Error::other("the group has no connection to post a window operation through")
-        }))
+        if self.connections.is_empty() {
+            // Every connection is gone (or none ever was): reported
+            // apart, so a window operation can be owed instead.
+            let message = match failure {
+                Some(e) => format!(
+                    "the group has no live connection to post a window operation through \
+                     (the last one failed: {e})"
+                ),
+                None => "the group has no connection to post a window operation through".into(),
+            };
+            return Err(io::Error::new(io::ErrorKind::NotConnected, message));
+        }
+        Err(failure.expect("a connection was tried"))
     }
 }
 
@@ -912,20 +972,26 @@ impl Service {
             Some(pd) => self.rdma.accept_group_into(&pd, group)?,
             None => self.rdma.accept_group(group)?,
         };
-        self.shared
-            .groups
-            .lock()
-            .unwrap()
-            .entry(group)
-            .or_insert_with(|| GroupEntry {
+        // The connection joins the group and, in the same lock hold,
+        // gets every window operation owed to the group: they were
+        // deferred because no connection was live, and this one is
+        // the first through which the reader can access anything —
+        // they take effect before its tuples are served, so before a
+        // correct reader issues any access.
+        let owed = {
+            let mut groups = self.shared.groups.lock().unwrap();
+            let entry = groups.entry(group).or_insert_with(|| GroupEntry {
                 pd: connection.protection_domain(),
                 connections: Vec::new(),
                 bindings: HashMap::new(),
-            })
-            .connections
-            .push(connection);
+                owed: HashMap::new(),
+            });
+            entry.connections.push(connection);
+            entry.apply_owed()
+        };
 
-        let (catalog, tuples) = match self.shared.catalog_and_tuples(group) {
+        let exchange = owed.and_then(|()| self.shared.catalog_and_tuples(group));
+        let (catalog, tuples) = match exchange {
             Ok(exchange) => exchange,
             Err(e) => {
                 // Say why, then close: the reader turns this into its
