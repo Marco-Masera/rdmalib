@@ -355,11 +355,12 @@ impl GroupConnection {
 
     /// Drain the completions the connection holds right now (one
     /// batch, without blocking) into its work request table, and give
-    /// back the slots of abandoned operations that completed.
-    pub(crate) fn poll(&mut self) -> io::Result<()> {
-        self.get()?.poll()?;
+    /// back the slots of abandoned operations that completed. Returns
+    /// how many completions were drained.
+    pub(crate) fn poll(&mut self) -> io::Result<usize> {
+        let drained = self.get()?.poll()?;
         self.sweep();
-        Ok(())
+        Ok(drained)
     }
 
     /// Give `slot` back to the staging pool.
@@ -707,9 +708,12 @@ pub struct Pending<'a, R> {
     /// bytes (empty for an unstaged operation); `None` once the
     /// outcome was collected or abandoned.
     finish: Option<Box<dyn FnOnce(&[u8]) -> R + 'a>>,
-    /// When the operation was posted: [`Self::poll`]'s completion
-    /// timeout runs from here.
-    posted: Instant,
+    /// When the operation's completion timeout started: read at the
+    /// first periodic clock check (the 128th poll), not at the post —
+    /// a clock read per post is latency-path cost, and the timeout is
+    /// 10 seconds, so starting it a few polls late is immaterial.
+    /// `None` until then.
+    started: Option<Instant>,
     /// The polls so far: the clock is only read every so often.
     polls: u32,
 }
@@ -738,31 +742,45 @@ impl<'a, R> Pending<'a, R> {
             generation,
             slot,
             finish: Some(finish),
-            posted: Instant::now(),
+            started: None,
             polls: 0,
         }
     }
 
     /// One non-blocking step: collect the outcome if its completion is
-    /// in; otherwise poll the connection once and try again; give up
-    /// once the completion timeout (counted from the post) is over.
+    /// in; otherwise poll the connection once and, if that drained
+    /// anything, try again; give up
+    /// once the completion timeout is over — counted from the first
+    /// clock check, 128 polls after the post (see `started`).
     /// `None`: still in flight.
     fn step(&mut self) -> Option<Step<R>> {
         if let Some(result) = self.try_collect() {
             return Some(Step::Completed(result));
         }
         let polled = self.connection.borrow_mut().poll();
-        if let Err(e) = polled {
-            self.abandon();
-            return Some(Step::Abandoned(e));
-        }
-        if let Some(result) = self.try_collect() {
-            return Some(Step::Completed(result));
+        match polled {
+            Err(e) => {
+                self.abandon();
+                return Some(Step::Abandoned(e));
+            }
+            // An empty poll brought nothing in: no second look.
+            Ok(0) => {}
+            Ok(_) => {
+                if let Some(result) = self.try_collect() {
+                    return Some(Step::Completed(result));
+                }
+            }
         }
         self.polls = self.polls.wrapping_add(1);
-        if self.polls & 127 == 0 && self.posted.elapsed() >= rdma::POLL_TIMEOUT {
-            self.abandon();
-            return Some(Step::Abandoned(timed_out()));
+        if self.polls & 127 == 0 {
+            match self.started {
+                None => self.started = Some(Instant::now()),
+                Some(started) if started.elapsed() >= rdma::POLL_TIMEOUT => {
+                    self.abandon();
+                    return Some(Step::Abandoned(timed_out()));
+                }
+                Some(_) => {}
+            }
         }
         None
     }
@@ -774,7 +792,8 @@ impl<'a, R> Pending<'a, R> {
     ///
     /// Each call that finds the operation in flight polls its
     /// connection once. The library's completion timeout (10 seconds)
-    /// runs from the submission: past it, the outcome is `TimedOut`.
+    /// runs from the operation's first polls (its clock starts at the
+    /// 128th): past it, the outcome is `TimedOut`.
     ///
     /// # Panics
     ///

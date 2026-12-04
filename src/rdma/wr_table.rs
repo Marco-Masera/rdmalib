@@ -16,6 +16,7 @@
 //!   still have to report never exceeds what it was sized for.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::verbs::CompletionError;
 
@@ -43,12 +44,42 @@ pub(crate) enum Taken {
     Unknown,
 }
 
+/// The hasher of the table's keys: work request ids are trusted,
+/// sequential integers, so one multiply (by an odd constant, the
+/// golden ratio's: a bijection that spreads consecutive ids over the
+/// high bits hashbrown's control bytes use) replaces SipHash, whose
+/// DoS resistance buys nothing here and costs ~15 ns per lookup — paid
+/// several times per operation, on the latency path (post, every
+/// completion, every poll of a waiter).
+#[derive(Default)]
+pub(crate) struct WrIdHasher(u64);
+
+impl Hasher for WrIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_u64(&mut self, id: u64) {
+        self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    /// Only `u64` keys are hashed (`write_u64`); this fallback keeps
+    /// the hasher total, mixing any other bytes in the same way.
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+}
+
 /// The outstanding work requests of one connection.
 #[derive(Debug, Default)]
 pub(crate) struct WrTable {
     /// Per work request id: the operation's name (for errors) and its
     /// state.
-    entries: HashMap<u64, (&'static str, WrState)>,
+    entries: HashMap<u64, (&'static str, WrState), BuildHasherDefault<WrIdHasher>>,
     /// Requests posted whose completion has not been polled yet,
     /// abandoned ones included.
     in_flight: usize,

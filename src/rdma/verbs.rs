@@ -1684,6 +1684,18 @@ impl Connection {
     /// included, so the wait always ends, bounded by
     /// [`POLL_TIMEOUT`] for a device that stopped reporting.
     fn reserve(&self) -> io::Result<u64> {
+        // The common case — room in the queue — reads no clock: the
+        // deadline is only set once a wait for room begins.
+        if self.wrs.borrow().in_flight() >= QUEUE_DEPTH {
+            self.wait_for_room()?;
+        }
+        Ok(self.wrs.borrow_mut().next_id())
+    }
+
+    /// [`Self::reserve`]'s slow path: drain completions until the send
+    /// queue has room, within [`POLL_TIMEOUT`].
+    #[cold]
+    fn wait_for_room(&self) -> io::Result<()> {
         let deadline = Instant::now() + POLL_TIMEOUT;
         while self.wrs.borrow().in_flight() >= QUEUE_DEPTH {
             if self.poll()? == 0 && Instant::now() >= deadline {
@@ -1693,7 +1705,7 @@ impl Connection {
                 ));
             }
         }
-        Ok(self.wrs.borrow_mut().next_id())
+        Ok(())
     }
 
     /// Post one work request — `op` names it — and record it as in
@@ -1720,17 +1732,26 @@ impl Connection {
         // ibv_poll_cq is a static inline call in verbs.h, dispatched
         // like ibv_post_send.
         let poll_cq = unsafe { (*(*self.cq).context).ops.poll_cq };
-        // SAFETY: `IbvWc` is plain data, valid zeroed; its size matches
-        // `struct ibv_wc` (pinned by the layout tests), so the array
-        // has the stride the device writes with.
-        let mut wcs: [IbvWc; POLL_BATCH] = unsafe { std::mem::zeroed() };
-        let ret = unsafe { poll_cq(self.cq, POLL_BATCH as c_int, wcs.as_mut_ptr()) };
+        // Left uninitialized: this runs on every spin of a waiter, and
+        // zeroing the batch (768 bytes) would cost more than the poll
+        // of an empty queue. The driver writes the first `ret` entries;
+        // only those are read.
+        let mut wcs = std::mem::MaybeUninit::<[IbvWc; POLL_BATCH]>::uninit();
+        // SAFETY: `IbvWc`'s size matches `struct ibv_wc` (pinned by the
+        // layout tests), so the array has the stride the device writes
+        // with, and it holds POLL_BATCH entries.
+        let ret = unsafe { poll_cq(self.cq, POLL_BATCH as c_int, wcs.as_mut_ptr().cast::<IbvWc>()) };
         if ret < 0 {
             check("ibv_poll_cq", -ret)?;
         }
-        let drained = ret.max(0) as usize;
+        let drained = (ret.max(0) as usize).min(POLL_BATCH);
+        // SAFETY: `ibv_poll_cq` initialized the first `drained`
+        // entries (it returns how many it wrote, at most the batch).
+        let wcs = unsafe {
+            std::slice::from_raw_parts(wcs.as_ptr().cast::<IbvWc>(), drained)
+        };
         let mut wrs = self.wrs.borrow_mut();
-        for wc in &wcs[..drained] {
+        for wc in wcs {
             let outcome = if wc.status == IBV_WC_SUCCESS {
                 Ok(())
             } else {
